@@ -1,0 +1,138 @@
+import base64
+import os
+import tempfile
+from pathlib import Path
+
+import cv2
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
+from ultralytics import YOLO
+
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+MODEL_PATH = Path(os.getenv("MODEL_PATH", PROJECT_DIR / "best.pt"))
+SAMPLE_VIDEO_PATH = PROJECT_DIR / "video_sidat1.mp4"
+TRACKER_PATH = Path(__file__).with_name("sidat_deepocsort.yaml")
+UPLOAD_TRACKER_PATH = Path(__file__).with_name("sidat_upload_tracktrack.yaml")
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
+
+app = FastAPI(title="Sidat Video Analysis API")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+model = None
+
+
+def get_model():
+    global model
+    if model is None:
+        if not MODEL_PATH.is_file():
+            raise HTTPException(status_code=503, detail=f"Model file not found: {MODEL_PATH}")
+        try:
+            model = YOLO(str(MODEL_PATH))
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"Could not load model: {exc}") from exc
+    return model
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "model_ready": MODEL_PATH.is_file()}
+
+
+@app.post("/analyze")
+async def analyze_video(video: UploadFile = File(...)):
+    suffix = Path(video.filename or "").suffix.lower()
+    if suffix not in ALLOWED_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="Unsupported video format")
+
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp:
+            temp_path = Path(temp.name)
+            size = 0
+            while chunk := await video.read(1024 * 1024):
+                size += len(chunk)
+                if size > MAX_UPLOAD_BYTES:
+                    raise HTTPException(status_code=413, detail="Video exceeds 500 MB")
+                temp.write(chunk)
+
+        return analyze_path(temp_path, video.filename or temp_path.name)
+    finally:
+        await video.close()
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)
+
+
+@app.post("/analyze-sample")
+def analyze_sample_video():
+    if not SAMPLE_VIDEO_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Sample video video_sidat1.mp4 was not found in the project folder")
+    return analyze_path(SAMPLE_VIDEO_PATH, SAMPLE_VIDEO_PATH.name)
+
+
+@app.get("/sample-video")
+def get_sample_video():
+    if not SAMPLE_VIDEO_PATH.is_file():
+        raise HTTPException(status_code=404, detail="Sample video video_sidat1.mp4 was not found in the project folder")
+    return FileResponse(SAMPLE_VIDEO_PATH, media_type="video/mp4", filename=SAMPLE_VIDEO_PATH.name)
+
+
+def analyze_path(video_path: Path, video_name: str):
+    detector = get_model()
+    tracker_path = TRACKER_PATH if video_name.lower() == SAMPLE_VIDEO_PATH.name.lower() else UPLOAD_TRACKER_PATH
+    capture = cv2.VideoCapture(str(video_path))
+    if not capture.isOpened():
+        raise HTTPException(status_code=400, detail="Could not read video")
+
+    try:
+        fps = capture.get(cv2.CAP_PROP_FPS) or 1
+        frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        track_step = max(1, round(fps / 10))
+        output_step = max(1, round(fps / 4))
+        if detector.predictor and hasattr(detector.predictor, "trackers"):
+            detector.predictor.trackers = []
+            detector.predictor.vid_path = [None]
+        frames = []
+        frame_index = 0
+        next_output = 0
+        while frame_index < frame_count:
+            ok, frame = capture.read()
+            if not ok:
+                break
+            result = detector.track(frame, persist=True, tracker=str(tracker_path), conf=0.05, iou=0.3, imgsz=512, verbose=False)[0]
+            if frame_index >= next_output:
+                boxes = []
+                if result.boxes is not None:
+                    for box in result.boxes:
+                        class_id = int(box.cls[0])
+                        boxes.append({
+                            "class_id": class_id,
+                            "class_name": result.names[class_id],
+                            "confidence": round(float(box.conf[0]), 4),
+                            "xyxy": [round(float(value), 1) for value in box.xyxy[0].tolist()],
+                            "track_id": int(box.id[0]) if box.id is not None else None,
+                        })
+                preview_scale = min(160 / frame.shape[1], 90 / frame.shape[0], 1)
+                preview = cv2.resize(frame, (max(1, round(frame.shape[1] * preview_scale)), max(1, round(frame.shape[0] * preview_scale))), interpolation=cv2.INTER_AREA)
+                encoded_ok, encoded_preview = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 55])
+                thumbnail = base64.b64encode(encoded_preview).decode("ascii") if encoded_ok else None
+                frames.append({"time_seconds": round(frame_index / fps, 2), "width": frame.shape[1], "height": frame.shape[0], "thumbnail": thumbnail, "detections": boxes})
+                next_output += output_step
+            if any(not capture.grab() for _ in range(track_step - 1)):
+                break
+            frame_index += track_step
+        return {
+            "video_name": video_name,
+            "duration_seconds": round(frame_count / fps, 2),
+            "sampled_frames": len(frames),
+            "frames": frames,
+            "note": "Visual ReID and motion tracking run at about 10 frames per second; results are sampled at about 4 frames per second. Sample IDs are assigned consistently by each track's video-wide median head-box size.",
+        }
+    finally:
+        capture.release()
