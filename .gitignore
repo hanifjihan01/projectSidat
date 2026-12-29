@@ -1,6 +1,10 @@
 # Local environments and generated files
 Backend/.venv/
 Backend/.cache/
+Backend/.env
+Backend/.env.neon
+/.env
+/.env.local
 Backend/__pycache__/
 Frontend/node_modules/
 Frontend/dist/
@@ -12,3 +16,5 @@ __pycache__/
 .tmp-*
 .DS_Store
 Thumbs.db
+.neon
+node_modules/

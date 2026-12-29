@@ -1,24 +1,38 @@
-import { useEffect, useRef, useState } from 'react'
-import { ArrowDownToLine, Camera, CheckCircle2, Expand, Fish, Info, Minimize2, Play, Ruler, ScanLine, Upload } from 'lucide-react'
-import { API_BASE_URL } from '../services/api'
+import { Modal } from '@mantine/core'
+import { useReducedMotion } from '@mantine/hooks'
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { ArrowDownToLine, Camera, CheckCircle2, Expand, Info, Minimize2, Pause, Play, Ruler, ScanLine } from 'lucide-react'
+import { EelIcon } from '../components/common/EelIcon'
+import { api } from '../services/api'
+import type { CompletedAnalysis } from '../data/analysisHistory'
 import eelImage from '../assets/eel-banner-v4.png'
+import sidatReference from '../data/sidat-reference.json'
 
-type Detection = { class_id: number; class_name: string; confidence: number; xyxy: number[]; track_id?: number | null; rawTrackId?: number | null }
+type Detection = { class_id: number; class_name: string; confidence: number; xyxy: number[]; track_id?: number | null; rawTrackId?: number | null; identity_marker?: string }
 type Frame = { time_seconds: number; width: number; height: number; thumbnail?: string | null; detections: Detection[] }
-type AnalysisResult = { video_name: string; duration_seconds: number; sampled_frames: number; frames: Frame[]; note: string }
-type FishEstimate = Detection & { time: number; width: number; height: number; headCm: number | null; lengthCm: number | null; weightG: number | null; extrapolated: boolean }
-type TrackCorrection = { time: number; trackId: number; fishId: number }
-const api = API_BASE_URL || 'http://localhost:8000'
+type AnalysisResult = { run_id: string; video_name: string; is_reference_sample?: boolean; duration_seconds: number; sampled_frames: number; frames: Frame[]; note: string }
+type FishEstimate = Detection & { time: number; width: number; height: number; headCm: number | null; lengthCm: number | null; weightG: number | null }
+type CameraScale = { pixelsPerCm: number; width: number; height: number }
+type Point = { x: number; y: number }
+const defaultHeadCorrectionCm = 2
+const maxReferenceHeadCm = sidatReference[sidatReference.length - 1].headCm
 const timeLabel = (seconds: number) => `${Math.floor(seconds / 60).toString().padStart(2, '0')}:${Math.floor(seconds % 60).toString().padStart(2, '0')}`
-const sampleSizes = [
-  { headCm: 2.1, lengthCm: 23.7, weightG: 24 },
-  { headCm: 3.5, lengthCm: 31, weightG: 41 },
-  { headCm: 4.6, lengthCm: 36.6, weightG: 85 },
-]
 
-export function Analysis({ file, onFileChange }: { file: File | null; onFileChange: (file: File | null) => void }) {
+export type LatestAnalysis = {
+  videoName: string
+  measurementSource?: string
+  fishCount: number
+  longest: { id: number; cm: number } | null
+  heaviest: { id: number; grams: number } | null
+}
+
+export function Analysis({ active, file, onFileChange, onComplete }: { active: boolean; file: File | null; onFileChange: (file: File | null) => void; onComplete: (analysis: CompletedAnalysis) => Promise<void> }) {
   const inputRef = useRef<HTMLInputElement>(null)
   const videoRef = useRef<HTMLVideoElement>(null)
+  const rulerPanelRef = useRef<HTMLDetailsElement>(null)
+  const fishTabsRef = useRef<HTMLDivElement>(null)
+  const lastPlaybackTime = useRef(0)
+  const [scalePromptOpened, setScalePromptOpened] = useState(false)
   const [result, setResult] = useState<AnalysisResult | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
@@ -26,15 +40,42 @@ export function Analysis({ file, onFileChange }: { file: File | null; onFileChan
   const [playing, setPlaying] = useState(false)
   const [hasPlayed, setHasPlayed] = useState(false)
   const [currentTime, setCurrentTime] = useState(0)
+  const [videoDuration, setVideoDuration] = useState(0)
+  const [completed, setCompleted] = useState(false)
   const [selectedDetection, setSelectedDetection] = useState(0)
   const [selectedTrackId, setSelectedTrackId] = useState<number | null>(null)
-  const [manualTrackCorrections, setManualTrackCorrections] = useState<TrackCorrection[]>([])
   const [seenTrackIds, setSeenTrackIds] = useState<number[]>([])
-  const [pixelsPerCm, setPixelsPerCm] = useState('')
+  const [cameraScale, setCameraScale] = useState<CameraScale | null>(null)
+  const [rulerCm, setRulerCm] = useState('')
+  const [rulerPixels, setRulerPixels] = useState('')
+  const [scaleDraftChanged, setScaleDraftChanged] = useState(false)
+  const [markingRuler, setMarkingRuler] = useState(false)
+  const [rulerStart, setRulerStart] = useState<Point | null>(null)
+  const [scaleError, setScaleError] = useState('')
   const [videoSize, setVideoSize] = useState({ width: 16, height: 9 })
   const [fullscreenSize, setFullscreenSize] = useState<{ width: number; height: number } | null>(null)
   const [localUrl, setLocalUrl] = useState<string | null>(null)
-  const frameMeasurements = result ? measureVideo(result, pixelsPerCm, manualTrackCorrections) : []
+  const trackedFrames = useMemo(() => result ? measureVideo(result) : [], [result])
+  const firstFrame = result?.frames[0]
+  const activeCameraScale = cameraScale && firstFrame?.width === cameraScale.width && firstFrame.height === cameraScale.height ? cameraScale : null
+  const needsScale = !activeCameraScale || scaleDraftChanged
+  const boxHeadCm = useMemo(() => activeCameraScale
+    ? estimateHeadsFromCameraScale(trackedFrames, activeCameraScale.pixelsPerCm)
+    : new Map<number, number>(), [trackedFrames, activeCameraScale])
+  const automaticHeadCm = useMemo(() => activeCameraScale
+    ? new Map([...boxHeadCm].map(([id, cm]) => [id, correctBoxHead(cm)]))
+    : new Map<number, number>(), [activeCameraScale, boxHeadCm])
+  const headSource = (id: number) => {
+    if (!automaticHeadCm.has(id)) return ''
+    if (activeCameraScale && automaticHeadCm.get(id) === boxHeadCm.get(id)) return 'Estimasi kotak awal'
+    return activeCameraScale ? 'Estimasi kotak terkoreksi' : 'Estimasi dari kotak'
+  }
+  const maxVideoHeadCm = [...automaticHeadCm.values()].reduce((maximum, value) => Math.max(maximum, value), maxReferenceHeadCm)
+  const frameMeasurements = useMemo(() => trackedFrames.map((frame) => frame.map((detection) => {
+    const id = detection.track_id
+    const headCm = id == null ? undefined : automaticHeadCm.get(id)
+    return headCm === undefined ? detection : { ...detection, ...estimateManualHead(headCm) }
+  })), [trackedFrames, automaticHeadCm])
   const detections = frameMeasurements.flat()
   const fishCount = new Set(detections.map((detection) => detection.track_id).filter((id): id is number => id != null)).size
   const fishSummaries = [...detections.reduce((groups, detection) => {
@@ -43,19 +84,58 @@ export function Analysis({ file, onFileChange }: { file: File | null; onFileChan
   }, new Map<number, FishEstimate[]>())].map(([trackId, observations]) => ({
     trackId,
     className: observations[0].class_name,
-    detection: hasPlayed ? observations.filter((detection) => detection.time <= currentTime).reduce<FishEstimate | undefined>((latest, current) => !latest || current.time > latest.time ? current : latest, undefined) ?? null : null,
+    detection: hasPlayed ? observations.filter((detection) => (completed || detection.time <= currentTime)).reduce<FishEstimate | undefined>((latest, current) => !latest || current.time > latest.time ? current : latest, undefined) ?? null : null,
   })).sort((a, b) => a.trackId - b.trackId)
   const activeFrame = result?.frames.reduce<Frame | undefined>((nearest, frame) => !nearest || Math.abs(frame.time_seconds - currentTime) < Math.abs(nearest.time_seconds - currentTime) ? frame : nearest, undefined)
   const activeFrameIndex = activeFrame && result ? result.frames.indexOf(activeFrame) : -1
+  const timelineFrames = useMemo(() => selectTimelineFrames(result?.frames ?? []), [result])
+  const previousPreview = timelineFrames.findLast((frame) => frame.time_seconds < currentTime - 0.05)
+  const nextPreview = timelineFrames.find((frame) => frame.time_seconds > currentTime + 0.05)
   const visibleDetections = activeFrameIndex >= 0 ? frameMeasurements[activeFrameIndex] : []
   const displayDetections = hasPlayed ? visibleDetections : []
   const selected = selectedTrackId == null
     ? displayDetections[selectedDetection] ?? displayDetections[0]
-    : hasPlayed ? detections.filter((detection) => detection.track_id === selectedTrackId && detection.time <= currentTime).reduce<FishEstimate | undefined>((latest, current) => !latest || current.time > latest.time ? current : latest, undefined) : undefined
+    : hasPlayed ? detections.filter((detection) => detection.track_id === selectedTrackId && (completed || detection.time <= currentTime)).reduce<FishEstimate | undefined>((latest, current) => !latest || current.time > latest.time ? current : latest, undefined) : undefined
   const selectedEstimate = hasEstimate(selected) ? selected : null
+  const reducedMotion = useReducedMotion()
+  const displayedProgress = completed ? 1 : resultCountProgress(currentTime, videoDuration)
+  const resultsVisible = completed || (hasPlayed && videoDuration > 0 && (!reducedMotion || displayedProgress === 1))
+  const counting = resultsVisible && displayedProgress < 1
+  const displayLength = (cm: number) => (cm * displayedProgress).toFixed(1)
+  const displayWeight = (grams: number) => (grams * displayedProgress).toFixed(1)
   const activeHeadFishId = selectedTrackId ?? (selected?.track_id ?? 1)
-  const knownSampleVideo = sampleVideo || (result?.video_name ?? file?.name)?.toLowerCase() === 'video_sidat1.mp4'
-  const fishTabIds = result ? seenTrackIds : [1, 2, 3]
+  const knownSampleVideo = sampleVideo || result?.is_reference_sample === true || (result?.video_name ?? file?.name)?.toLowerCase() === 'video_sidat1.mp4'
+  const showFishSummary = hasPlayed && (knownSampleVideo || (resultsVisible && !counting))
+  const hasDetectionRows = !!result && (showFishSummary ? fishSummaries.length > 0 : displayDetections.length > 0)
+  const fishTabIds = seenTrackIds
+
+  const markPoint = (point: Point) => {
+    if (!rulerStart) {
+      setRulerStart(point)
+      return
+    }
+    const distance = Math.hypot(point.x - rulerStart.x, point.y - rulerStart.y)
+    if (!(distance > 0)) return
+    setRulerPixels(String(distance))
+    setScaleDraftChanged(true)
+    setMarkingRuler(false)
+    setRulerStart(null)
+  }
+
+  const saveCameraScale = (pixels: number, centimeters: number) => {
+    if (!activeFrame) return
+    const pixelsPerCm = pixels / centimeters
+    if (!(pixels > 0 && centimeters > 0 && Number.isFinite(pixelsPerCm) && pixelsPerCm > 0)) {
+      setScaleError('Masukkan panjang penggaris dan jarak piksel yang lebih dari nol.')
+      return
+    }
+    const scale = { pixelsPerCm, width: activeFrame.width, height: activeFrame.height }
+    setCameraScale(scale)
+    setScaleDraftChanged(false)
+    setScaleError('')
+    setMarkingRuler(false)
+    setRulerStart(null)
+  }
 
   const rememberDetectedFish = (time: number) => {
     const detectedIds = detections.filter((detection) => detection.time <= time && detection.track_id != null).map((detection) => detection.track_id!)
@@ -71,14 +151,28 @@ export function Analysis({ file, onFileChange }: { file: File | null; onFileChan
 
   useEffect(() => { setSelectedDetection(0) }, [activeFrame?.time_seconds])
 
+  useEffect(() => {
+    if (!active) videoRef.current?.pause()
+  }, [active])
+
   const analyze = async (sample = false) => {
-    setBusy(true); setError(''); setResult(null); setSelectedTrackId(null); setSeenTrackIds([]); setManualTrackCorrections([]); setSampleVideo(sample); setCurrentTime(0); setHasPlayed(false)
+    if (!sample && !file) return
+    setScalePromptOpened(false)
+    setScaleDraftChanged(false)
+    setMarkingRuler(false)
+    setRulerStart(null)
+    setRulerPixels('')
+    setScaleError('')
+    lastPlaybackTime.current = 0
+    setPlaying(false)
+    setCompleted(false)
+    setVideoDuration(0)
+    setBusy(true); setError(''); setResult(null); setSelectedTrackId(null); setSeenTrackIds([]); setSampleVideo(sample); setCurrentTime(0); setHasPlayed(false)
     try {
       const body = sample ? undefined : (() => { const form = new FormData(); if (file) form.append('video', file); return form })()
-      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}`, { method: 'POST', ...(body ? { body } : {}) })
+      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
       const data = await response.json()
       if (!response.ok) throw new Error(data.detail || 'Video gagal diproses')
-      setPixelsPerCm('')
       setResult(data)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Backend tidak dapat dihubungi.')
@@ -86,15 +180,37 @@ export function Analysis({ file, onFileChange }: { file: File | null; onFileChan
   }
 
   const downloadCsv = () => {
-    const rows = [['Waktu (detik)', 'ID ikan', 'Kelas model', 'Keyakinan', 'Kotak kepala (px)', 'Panjang kepala (cm)', 'Estimasi panjang total (cm)', 'Estimasi bobot (g)', 'Status'], ...detections.map((d) => [d.time, d.track_id == null ? '' : `Sidat ${d.track_id}`, d.class_name, `${(d.confidence * 100).toFixed(1)}%`, d.xyxy.join(';'), d.headCm?.toFixed(2) ?? '', d.lengthCm?.toFixed(2) ?? '', d.weightG?.toFixed(2) ?? '', d.lengthCm !== null ? d.extrapolated ? 'Ekstrapolasi' : 'Estimasi' : 'Perlu kalibrasi'])]
+    if (!result || !completed) return
+    const decimal = (value: number | null | undefined, places: number) => value?.toFixed(places).replace('.', ',') ?? ''
+    const rows = [
+      ['ID ikan', 'Panjang kepala (cm)', 'Sumber panjang kepala', 'Estimasi panjang total (cm)', 'Estimasi bobot (g)', 'Status'],
+      ...fishSummaries.map(({ trackId, detection }) => [
+        `Sidat ${trackId}`,
+        decimal(detection?.headCm, 2),
+        headSource(trackId),
+        decimal(detection?.lengthCm, 1),
+        decimal(detection?.weightG, 1),
+        hasEstimate(detection) ? estimateMethod(detection.headCm) : detection?.headCm != null ? 'Di luar rentang acuan' : 'Panjang kepala belum diisi',
+      ]),
+    ]
     const link = document.createElement('a')
-    link.href = URL.createObjectURL(new Blob([rows.map((row) => row.join(',')).join('\n')], { type: 'text/csv;charset=utf-8' }))
+    link.href = URL.createObjectURL(new Blob(['\uFEFF', rows.map((row) => row.join(';')).join('\r\n')], { type: 'text/csv;charset=utf-8' }))
     link.download = 'hasil-deteksi-sidat.csv'; link.click(); URL.revokeObjectURL(link.href)
   }
 
-  const seek = (time: number) => { setCurrentTime(time); if (videoRef.current) videoRef.current.currentTime = time }
+  const seek = (time: number) => {
+    const video = videoRef.current
+    if (!completed || markingRuler || !video) return
+    video.currentTime = time
+    setCurrentTime(video.currentTime)
+  }
   const selectFish = (trackId: number) => {
     setSelectedTrackId(trackId)
+  }
+
+  const selectDetectionBox = (detection: FishEstimate, index: number) => {
+    setSelectedDetection(index)
+    setSelectedTrackId(detection.track_id ?? null)
   }
 
   const toggleVideoFullscreen = () => {
@@ -118,79 +234,312 @@ export function Analysis({ file, onFileChange }: { file: File | null; onFileChan
       if (document.fullscreenElement !== videoRef.current?.parentElement) setFullscreenSize(null)
     }
     document.addEventListener('fullscreenchange', resetFullscreenSize)
-    return () => document.removeEventListener('fullscreenchange', resetFullscreenSize)
+    return () => {
+      document.removeEventListener('fullscreenchange', resetFullscreenSize)
+    }
   }, [])
 
   return <div className="page-view analysis-page">
     <section className="analysis-stat-grid" aria-label="Ringkasan analisis">
-      <article className="analysis-stat-card"><span className="analysis-stat-icon mint"><Fish size={17} /></span><div><small>{result?.video_name.toLowerCase() === 'video_sidat1.mp4' ? 'Ikan terlacak' : 'ID pelacakan'}</small><b>{result ? fishCount : '—'}</b><em>{result ? `${detections.length} deteksi pada semua sampel frame` : 'Belum dianalisis'}</em></div></article>
+      <article className="analysis-stat-card"><span className="analysis-stat-icon mint"><EelIcon size={17} /></span><div><small>{result?.video_name.toLowerCase() === 'video_sidat1.mp4' ? 'Ikan terlacak' : 'ID pelacakan'}</small><b>{result ? fishCount : '—'}</b><em>{result ? `${detections.length} deteksi pada semua sampel frame` : 'Belum dianalisis'}</em></div></article>
       <article className="analysis-stat-card"><span className="analysis-stat-icon blue"><Camera size={17} /></span><div><small>Frame dianalisis</small><b>{result?.sampled_frames ?? '—'}</b><em>{result ? 'Sekitar empat frame per detik' : 'Menunggu video'}</em></div></article>
-      <article className="analysis-stat-card"><span className="analysis-stat-icon violet"><Ruler size={17} /></span><div><small>Estimasi panjang total</small><b>{selectedEstimate ? `${selectedEstimate.lengthCm.toFixed(1)} cm` : result && !hasPlayed ? '0.0 cm' : '—'}</b><em>{selectedEstimate ? `Bobot ${selectedEstimate.weightG.toFixed(1)} g` : result && !hasPlayed ? 'Bobot 0.0 g' : 'Pemetaan dari ukuran kepala sampel'}</em></div></article>
+      <article className="analysis-stat-card"><span className="analysis-stat-icon violet"><Ruler size={17} /></span><div><small>Estimasi panjang total</small><b>{resultsVisible && selectedEstimate ? `${displayLength(selectedEstimate.lengthCm)} cm` : '—'}</b><em>{!resultsVisible ? 'Hasil tersedia setelah video diputar' : selectedEstimate ? `Bobot ${displayWeight(selectedEstimate.weightG)} g${selectedEstimate.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : selected?.headCm != null ? 'Di luar rentang acuan' : 'Panjang kepala belum diisi'}</em></div></article>
       <article className="analysis-stat-card"><span className="analysis-stat-icon mint"><ScanLine size={17} /></span><div><small>Status model</small><b>{result ? 'Selesai' : busy ? 'Memproses…' : 'Ready'}</b><em>{result ? 'Deteksi video selesai' : 'YOLO sidat'}</em></div></article>
     </section>
 
     <div className="analysis-workspace">
+      <div className="analysis-column">
       <section className="analysis-panel video-analysis-panel">
-        <div className="analysis-panel-heading"><div className="analysis-heading-title"><span className="analysis-heading-icon"><Camera size={16} /></span><div><h2>Hasil Analisis <span className="demo-tag"><i /> {result ? 'MODEL AKTIF' : 'VIDEO'}</span></h2><p>{result?.video_name ?? file?.name ?? 'Pilih video untuk memulai analisis'}</p></div></div></div>
+        <div className="analysis-panel-heading"><div className="analysis-heading-title"><span className="analysis-heading-icon"><Camera size={16} /></span><div><h2>Hasil Analisis <span className="demo-tag"><i /> {result ? 'MODEL AKTIF' : 'VIDEO'}</span></h2><p>{result ? <button type="button" className="analysis-file-trigger" aria-label={`Ganti video: ${result.video_name}`} onClick={() => inputRef.current?.click()}>{result.video_name}</button> : file?.name ?? 'Pilih video untuk memulai analisis'}</p></div></div></div>
         <div className="analysis-action-buttons" style={{ margin: '10px 0' }}>
-          <button onClick={() => inputRef.current?.click()}><Upload size={13} /> Pilih Video</button>
-          <input ref={inputRef} type="file" accept="video/*" hidden onChange={(e) => { onFileChange(e.target.files?.[0] ?? null); setSampleVideo(false); setResult(null); setSeenTrackIds([]); setManualTrackCorrections([]); setHasPlayed(false) }} />
-          <button className="action-run" disabled={busy || !file} onClick={() => analyze()}><Play size={12} /> {busy && !sampleVideo ? 'Memproses…' : 'Analisis Video'}</button>
+          <input ref={inputRef} type="file" accept="video/*" hidden onChange={(event) => {
+            const selectedFile = event.currentTarget.files?.[0]
+            event.currentTarget.value = ''
+            if (!selectedFile) return
+            onFileChange(selectedFile)
+            setResult(null)
+            setError('')
+            setCompleted(false)
+            setHasPlayed(false)
+          }} />
+          <button className="action-run" disabled={busy || !file} onClick={() => void analyze()}><Play size={12} /> {busy && !sampleVideo ? 'Memproses…' : 'Analisis Video'}</button>
           <button disabled={busy} onClick={() => analyze(true)}><Play size={12} /> {busy && sampleVideo ? 'Memproses…' : 'Gunakan video_sidat1.mp4'}</button>
         </div>
-        {result && knownSampleVideo && <p style={{ margin: '0 0 10px', color: '#a9cabe', fontSize: 9 }}>Kalibrasi ukuran kepala memakai tiga sidat acuan; hasil perlu diuji lagi pada sidat lain.</p>}
-        {result && !knownSampleVideo && <label style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '8px 0 12px', color: '#a9cabe', fontSize: 9 }}>
-          Skala kalibrasi (piksel per cm)
-          <input aria-label="Skala kalibrasi dalam piksel per sentimeter" type="number" min="5" step="0.1" value={pixelsPerCm} onChange={(e) => setPixelsPerCm(e.target.value)} placeholder="kalibrasikan" style={{ width: 100, padding: '5px 7px', border: '1px solid #245b4c', borderRadius: 6, color: '#eafff4', background: '#0a342c' }} />
-          <span>Atau isi hasil pengukuran penggaris pada bidang yang sama.</span>
-        </label>}
-        {result && pixelsPerCm && (Number(pixelsPerCm) < 5 || Number(pixelsPerCm) > 1000) && <p role="alert" style={{ color: '#ffc16a', fontSize: 9 }}>Skala {pixelsPerCm} px/cm terlalu kecil/besar untuk dipakai. Gunakan kalibrasi dari sampel atau nilai antara 5–1000 px/cm.</p>}
+        {result && <details ref={rulerPanelRef} className="head-length-editor">
+          <summary>Skala penggaris{activeCameraScale ? ` · ${activeCameraScale.pixelsPerCm.toFixed(2)} px/cm aktif` : ''}</summary>
+          <p>Jeda di frame yang jelas, lalu tandai dua ujung sisi dalam akuarium yang panjangnya diketahui. Gunakan skala ini untuk posisi kamera dan zoom yang sama.</p>
+          {cameraScale && !activeCameraScale && <p>Skala tersimpan untuk video {cameraScale.width} × {cameraScale.height} piksel.</p>}
+          <form className="head-length-fields" onChange={() => {
+            setScaleDraftChanged(true)
+            videoRef.current?.pause()
+          }} onSubmit={(event) => { event.preventDefault(); saveCameraScale(Number(rulerPixels), Number(rulerCm)) }}>
+            <label>Jarak asli (cm) <input type="number" min="0.01" step="any" required value={rulerCm} onChange={(event) => setRulerCm(event.target.value)} /></label>
+            <label>Jarak (piksel) <input type="number" min="0.01" step="any" required value={rulerPixels} onChange={(event) => setRulerPixels(event.target.value)} /></label>
+            <div className="analysis-action-buttons">
+              <button type="button" disabled={!activeFrame} onClick={() => {
+                videoRef.current?.pause()
+                setMarkingRuler(!markingRuler)
+                setRulerStart(null)
+              }}>{markingRuler ? 'Batalkan penandaan' : 'Tandai acuan skala'}</button>
+              <button type="submit" className="action-run" disabled={!activeFrame || !rulerPixels}>Simpan skala</button>
+              {cameraScale && <button type="button" onClick={() => {
+                setCameraScale(null)
+                videoRef.current?.pause()
+                setScaleError('')
+              }}>Hapus skala</button>}
+            </div>
+          </form>
+          {scaleError && <p role="alert">{scaleError}</p>}
+          {markingRuler && <p role="status">Klik ujung {rulerStart ? 'kedua' : 'pertama'} lebar pada video.</p>}
+        </details>}
+        {result && !activeCameraScale && <p className="analysis-disclaimer">Kotak deteksi terbaca dalam piksel. Aktifkan skala penggaris agar kepala otomatis diperkirakan dalam cm.</p>}
+        {result && <Modal.Root opened={active && scalePromptOpened} onClose={() => setScalePromptOpened(false)} centered size={400}
+          returnFocus={false} portalProps={{ target: fullscreenSize ? videoRef.current?.parentElement ?? undefined : undefined }}
+          classNames={{ content: 'head-length-dialog' }}
+          transitionProps={{ transition: 'fade-up', duration: reducedMotion ? 0 : 220, exitDuration: reducedMotion ? 0 : 160 }}>
+          <Modal.Overlay color="#001510" backgroundOpacity={0.58} />
+          <Modal.Content>
+            <Modal.Header className="head-length-header">
+              <span className="head-length-icon"><Ruler size={20} /></span>
+              <Modal.Title>Atur skala video</Modal.Title>
+            </Modal.Header>
+            <Modal.Body className="scale-prompt-body">
+              <p>Isi jarak asli dalam cm dan jarak dalam piksel. Jarak piksel bisa diisi otomatis dengan menandai dua titik acuan di video.</p>
+              <p>Simpan skala, lalu tekan Play.</p>
+              <div className="analysis-action-buttons scale-prompt-actions">
+                <button type="button" onClick={() => setScalePromptOpened(false)}>Tutup</button>
+                <button type="button" className="action-run" onClick={async () => {
+                  setScalePromptOpened(false)
+                  if (document.fullscreenElement === videoRef.current?.parentElement) await document.exitFullscreen().catch(() => undefined)
+                  const panel = rulerPanelRef.current
+                  if (panel) {
+                    panel.open = true
+                    panel.scrollIntoView({ block: 'center' })
+                  }
+                }}>Buka skala penggaris</button>
+              </div>
+            </Modal.Body>
+          </Modal.Content>
+        </Modal.Root>}
         {error && <p role="alert" style={{ color: '#ff6b6b', margin: '8px 0' }}>{error}</p>}
         {result && <>
           <div className="analysis-video" style={{ aspectRatio: `${videoSize.width} / ${videoSize.height}`, height: fullscreenSize?.height ?? 'auto', width: fullscreenSize?.width }}>
-            <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} controls controlsList="nofullscreen" playsInline onPlay={(e) => { setPlaying(true); setHasPlayed(true); rememberDetectedFish(e.currentTarget.currentTime) }} onPause={() => setPlaying(false)} onTimeUpdate={(e) => { setCurrentTime(e.currentTarget.currentTime); rememberDetectedFish(e.currentTarget.currentTime) }} onLoadedMetadata={(e) => setVideoSize({ width: e.currentTarget.videoWidth || 16, height: e.currentTarget.videoHeight || 9 })} />
+            <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
+              onPlay={(event) => {
+                if (needsScale) {
+                  event.currentTarget.pause()
+                  setScalePromptOpened(true)
+                  return
+                }
+                setMarkingRuler(false)
+                setRulerStart(null)
+                setPlaying(true)
+                setHasPlayed(true)
+                rememberDetectedFish(event.currentTarget.currentTime)
+              }}
+              onPause={() => setPlaying(false)}
+              onSeeking={(event) => {
+                const video = event.currentTarget
+                if (!completed && video.currentTime !== lastPlaybackTime.current) video.currentTime = lastPlaybackTime.current
+              }}
+              onTimeUpdate={(event) => {
+                const video = event.currentTarget
+                if (video.seeking) return
+                lastPlaybackTime.current = video.currentTime
+                setCurrentTime(video.currentTime)
+                rememberDetectedFish(video.currentTime)
+              }}
+              onEnded={(event) => {
+                const video = event.currentTarget
+                if (video.seeking || !video.ended || completed) return
+                setCurrentTime(video.currentTime)
+                setPlaying(false)
+                setCompleted(true)
+                const finalFish = new Map<number, FishEstimate>()
+                for (const detection of detections) {
+                  const trackId = detection.track_id
+                  if (trackId != null && detection.time > (finalFish.get(trackId)?.time ?? -1)) finalFish.set(trackId, detection)
+                }
+                void onComplete({
+                  id: result.run_id,
+                  videoName: result.video_name,
+                  fish: Array.from(finalFish, ([trackId, { confidence, lengthCm, weightG }]) => ({ trackId, confidence, lengthCm, weightG })),
+                })
+              }}
+              onLoadedMetadata={(event) => {
+                const video = event.currentTarget
+                setVideoSize({ width: video.videoWidth || 16, height: video.videoHeight || 9 })
+                setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0)
+              }} />
             <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
-              {displayDetections.map((d) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: d.rawTrackId == null ? 'default' : 'pointer' }} onClick={() => { if (d.rawTrackId == null || !hasPlayed || knownSampleVideo) return; const fishId = selectedTrackId ?? activeHeadFishId; const trackId = d.rawTrackId; setManualTrackCorrections((previous) => [...previous.filter((correction) => correction.trackId !== trackId || correction.time !== d.time), { trackId, time: d.time, fishId }]); setSelectedTrackId(fishId) }} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{d.lengthCm !== null && d.weightG !== null ? ` · ${d.lengthCm.toFixed(1)} cm · ${d.weightG.toFixed(1)} g` : ''}</text></g> })}
+              {displayDetections.map((d, index) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: 'pointer' }} onClick={() => selectDetectionBox(d, index)} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</text></g> })}
             </svg>
+            {markingRuler && activeFrame && <svg viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`} preserveAspectRatio="none"
+              aria-label="Tandai acuan skala"
+              style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 4, cursor: 'crosshair' }}
+              onClick={(event) => {
+                const bounds = event.currentTarget.getBoundingClientRect()
+                markPoint({
+                  x: (event.clientX - bounds.left) * activeFrame.width / bounds.width,
+                  y: (event.clientY - bounds.top) * activeFrame.height / bounds.height,
+                })
+              }}>
+              {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={5} fill="#ffcb68" />}
+            </svg>}
             <button className="analysis-fullscreen-button" type="button" aria-label={fullscreenSize ? 'Keluar dari layar penuh' : 'Perbesar video'} onClick={toggleVideoFullscreen}>{fullscreenSize ? <Minimize2 size={14} /> : <Expand size={14} />}</button>
             <div className="video-live-label"><i /> VIDEO <span>DETEKSI MODEL</span></div>
+            <div className="analysis-playback">
+              <button type="button" aria-label={playing ? 'Jeda video' : 'Putar video'} onClick={() => {
+                const video = videoRef.current
+                if (!video) return
+                if (video.paused && needsScale) setScalePromptOpened(true)
+                else if (video.paused) void video.play().catch(() => setError('Video tidak dapat diputar.'))
+                else video.pause()
+              }}>{playing ? <Pause size={16} /> : <Play size={16} />}</button>
+              {completed && videoDuration > 0
+                ? <input type="range" aria-label="Posisi pemutaran video" aria-valuetext={timeLabel(currentTime)}
+                    min={0} max={videoDuration} step="any" value={currentTime}
+                    disabled={markingRuler} onChange={(event) => seek(event.currentTarget.valueAsNumber)} />
+                : <progress aria-label="Progres pemutaran video" max={videoDuration || 1} value={currentTime} />}
+              <time>{timeLabel(currentTime)} / {timeLabel(videoDuration)}</time>
+            </div>
           </div>
+          <p className="analysis-disclaimer" role="status">{completed ? 'Video selesai · hasil akhir dan CSV tersedia' : counting ? 'Hasil estimasi · angka bergerak menuju hasil akhir' : resultsVisible ? 'Estimasi akhir · CSV tersedia setelah video selesai' : 'Putar video untuk melihat estimasi.'}</p>
           <div className="analysis-video-foot"><span><i className="live-indicator" /> {displayDetections.length} deteksi pada {timeLabel(currentTime)}</span><span>{result.duration_seconds.toFixed(1)} detik <b>•</b> {result.sampled_frames} frame sampel</span></div>
-          <div className="detection-timeline"><div className="detection-timeline-title">Frame hasil deteksi <span>· klik untuk memutar</span></div><div className="timeline-strip"><button className="timeline-nav" aria-label="Frame sebelumnya" onClick={() => seek(result.frames[Math.max(0, (activeFrame ? result.frames.indexOf(activeFrame) : 0) - 1)]?.time_seconds ?? 0)}>‹</button><div className="detection-timeline-frames">{result.frames.map((frame) => <button key={frame.time_seconds} className={Math.abs(frame.time_seconds - currentTime) < .6 ? 'active' : ''} onClick={() => seek(frame.time_seconds)} aria-label={`Putar dari ${timeLabel(frame.time_seconds)}`}><img src={frame.thumbnail ? `data:image/jpeg;base64,${frame.thumbnail}` : eelImage} alt="" loading="lazy" decoding="async" /><span>{timeLabel(frame.time_seconds)} · {frame.detections.length}</span></button>)}</div><button className="timeline-nav" aria-label="Frame berikutnya" onClick={() => seek(result.frames[Math.min(result.frames.length - 1, (activeFrame ? result.frames.indexOf(activeFrame) : 0) + 1)]?.time_seconds ?? 0)}>›</button></div></div>
+          <div className="detection-timeline">
+            <div className="detection-timeline-title">Cuplikan tiap 20 detik <span>{completed ? '· pilih cuplikan untuk ditinjau' : '· navigasi terbuka setelah video selesai'}</span></div>
+            <div className="timeline-strip">
+              <button className="timeline-nav" aria-label="Cuplikan sebelumnya" disabled={!completed || !previousPreview} onClick={() => { if (previousPreview) seek(previousPreview.time_seconds) }}>‹</button>
+              <div className="detection-timeline-frames">
+                {timelineFrames.length ? timelineFrames.map((frame) => (
+                  <button key={frame.time_seconds} className={Math.abs(frame.time_seconds - currentTime) < .6 ? 'active' : ''} disabled={!completed}
+                    onClick={() => seek(frame.time_seconds)} aria-label={`Tinjau cuplikan ${timeLabel(frame.time_seconds)}`}
+                    title={`Frame asli pada detik ${frame.time_seconds.toLocaleString('id-ID', { maximumFractionDigits: 2 })}`}>
+                    <img src={`data:image/jpeg;base64,${frame.thumbnail}`} alt="" loading="lazy" decoding="async" />
+                    <span>{timeLabel(frame.time_seconds)}</span>
+                  </button>
+                )) : <div className="timeline-empty-placeholder">Cuplikan asli tidak tersedia.</div>}
+              </div>
+              <button className="timeline-nav" aria-label="Cuplikan berikutnya" disabled={!completed || !nextPreview} onClick={() => { if (nextPreview) seek(nextPreview.time_seconds) }}>›</button>
+            </div>
+          </div>
         </>}
-        {!result && <div className="analysis-video" style={{ display: 'grid', placeItems: 'center', color: '#95b8aa', padding: 20 }}>{busy ? <div className="analysis-processing" role="status" aria-live="polite"><span className="upload-spinner" /><span>Video sedang diproses oleh model…</span></div> : <span>Pilih video, lalu jalankan analisis untuk melihat pemutar dan deteksi.</span>}</div>}
-        {!result && <div className="detection-timeline"><div className="detection-timeline-title">Frame hasil deteksi <span>· menunggu video</span></div><div className="timeline-strip"><button className="timeline-nav" aria-label="Frame sebelumnya" disabled>‹</button><div className="timeline-empty-placeholder">Potongan video muncul setelah video diunggah.</div><button className="timeline-nav" aria-label="Frame berikutnya" disabled>›</button></div></div>}
+        {!result && <div className="analysis-video" style={{ display: 'grid', placeItems: 'center', color: '#95b8aa', padding: 20 }}>{busy ? <div className="analysis-processing" role="status" aria-live="polite"><span className="upload-spinner" /><span>Video sedang diproses oleh model…</span></div> : <button type="button" className="analysis-file-trigger analysis-file-drop-area" onClick={() => inputRef.current?.click()}>{file ? 'Video siap dianalisis. Klik di sini untuk mengganti file.' : 'Klik di sini untuk memilih video.'}</button>}</div>}
+        {!result && <div className="detection-timeline"><div className="detection-timeline-title">Cuplikan tiap 20 detik <span>· menunggu video</span></div><div className="timeline-strip"><button className="timeline-nav" aria-label="Frame sebelumnya" disabled>‹</button><div className="timeline-empty-placeholder">Potongan video muncul setelah video diunggah.</div><button className="timeline-nav" aria-label="Frame berikutnya" disabled>›</button></div></div>}
       </section>
-
+      <section className="analysis-panel insight-bottom-panel"><div className="analysis-panel-heading"><div><Info size={15} /><h2>Ringkasan</h2></div></div><p className="analysis-disclaimer">{result?.note ?? 'Jalankan analisis untuk memproses video dengan model sidat.'}</p></section>
+      </div>
+      <div className="analysis-column">
       <section className="analysis-panel detection-detail-panel">
-        <div className="analysis-panel-heading detail-heading"><div><h2>{knownSampleVideo ? 'Ringkasan Ikan' : 'Deteksi pada Frame'}</h2><p>{knownSampleVideo ? `${fishSummaries.length} ID ikan · klik untuk melihat` : `${displayDetections.length} kotak pada ${timeLabel(currentTime)}`}</p></div><span className="detection-count"><Fish size={13} /> {(knownSampleVideo ? fishSummaries.length : displayDetections.length).toString().padStart(2, '0')}</span></div>
-        <div className="analysis-tabs" role="tablist" aria-label="Hasil deteksi"><button className="active"><ScanLine size={12} /> {knownSampleVideo ? 'Ikan per ID' : 'Frame aktif'}</button><button onClick={downloadCsv} disabled={!result}><ArrowDownToLine size={12} /> CSV</button></div>
-        <div className="detected-fish-list" style={!result ? { display: 'none' } : undefined}>{knownSampleVideo ? fishSummaries.map(({ trackId, className, detection }, index) => <button key={trackId} className={`detected-fish-row ${selectedTrackId === trackId ? 'selected' : ''}`} onClick={() => selectFish(trackId)}><span className={`fish-thumb thumb-${index % 3}`}><img src={eelImage} alt="" /></span><span className="detected-fish-copy"><b>Sidat #{trackId} <small style={{ color: '#9cbcaf' }}>{className}</small></b><small>Keyakinan {detection ? `${(detection.confidence * 100).toFixed(1)}% · ${detection.lengthCm?.toFixed(1) ?? '0.0'} cm · ${detection.weightG?.toFixed(1) ?? '0.0'} g` : '0.0% · 0.0 cm · 0.0 g'}</small></span><ChevronRight size={13} /></button>) : displayDetections.map((d, index) => <button key={`${activeFrame?.time_seconds}-${d.track_id ?? index}`} className={`detected-fish-row ${selectedDetection === index ? 'selected' : ''}`} onClick={() => { setSelectedDetection(index); setSelectedTrackId(d.track_id ?? null) }}><span className={`fish-thumb thumb-${index % 3}`}><img src={eelImage} alt="" /></span><span className="detected-fish-copy"><b>{d.track_id == null ? 'Sidat' : `Sidat #${d.track_id}`} <small style={{ color: '#9cbcaf' }}>{d.class_name}</small></b><small>Keyakinan {(d.confidence * 100).toFixed(1)}%{d.lengthCm !== null && d.weightG !== null ? ` · ${d.lengthCm.toFixed(1)} cm · ${d.weightG.toFixed(1)} g` : ''}</small></span><ChevronRight size={13} /></button>)}</div>
-        {!result && <p style={{ display: 'grid', placeItems: 'center', flex: 1, width: '100%', color: '#9cbcaf', fontSize: 10, margin: 0, padding: 10, textAlign: 'center' }}>Hasil deteksi akan muncul di sini setelah analisis.</p>}
-        <div className="selected-summary"><span className="summary-check"><CheckCircle2 size={13} /></span><div><b>{selected ? 'Deteksi terpilih' : 'Menunggu deteksi'}</b><small>{selected ? `${selected.class_name} · ${(selected.confidence * 100).toFixed(1)}% · ${timeLabel(selected.time)}` : 'Putar video hasil analisis'}</small></div><button aria-label="Unduh hasil CSV" disabled={!result} onClick={downloadCsv}><ArrowDownToLine size={14} /></button></div>
+        <div className="analysis-panel-heading detail-heading"><div><h2>{showFishSummary ? 'Ringkasan Ikan' : 'Deteksi pada Frame'}</h2><p>{showFishSummary ? `${fishSummaries.length} ID ikan · klik untuk melihat` : `${displayDetections.length} kotak pada ${timeLabel(currentTime)}`}</p></div><span className="detection-count"><EelIcon size={13} /> {(showFishSummary ? fishSummaries.length : displayDetections.length).toString().padStart(2, '0')}</span></div>
+        <div className="analysis-tabs" role="tablist" aria-label="Hasil deteksi"><button className="active"><ScanLine size={12} /> {showFishSummary ? 'Ikan per ID' : 'Frame aktif'}</button><button onClick={downloadCsv} disabled={!result || !completed}><ArrowDownToLine size={12} /> CSV</button></div>
+        <div className="detected-fish-list" hidden={!hasDetectionRows} style={!hasDetectionRows ? { display: 'none' } : undefined}>{showFishSummary ? fishSummaries.map(({ trackId, className, detection }, index) => <button key={trackId} className={`detected-fish-row ${selectedTrackId === trackId ? 'selected' : ''}`} onClick={() => selectFish(trackId)}><span className={`fish-thumb thumb-${index % 3}`}><img src={eelImage} alt="" /></span><span className="detected-fish-copy"><b>Sidat #{trackId} <small style={{ color: '#9cbcaf' }}>{className}</small></b><small>Keyakinan {detection ? `${(detection.confidence * 100).toFixed(1)}%${!resultsVisible ? '' : ` · ${hasEstimate(detection) ? `${displayLength(detection.lengthCm)} cm · ${displayWeight(detection.weightG)} g${detection.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : detection.headCm !== null ? 'Di luar rentang acuan' : 'Panjang kepala belum diisi'}`}` : '—'}</small></span><ChevronRight size={13} /></button>) : displayDetections.map((d, index) => <button key={d.track_id == null ? `box-${activeFrame?.time_seconds}-${index}` : `fish-${d.track_id}`} className={`detected-fish-row ${selectedDetection === index ? 'selected' : ''}`} onClick={() => { setSelectedDetection(index); setSelectedTrackId(d.track_id ?? null) }}><span className={`fish-thumb thumb-${index % 3}`}><img src={eelImage} alt="" /></span><span className="detected-fish-copy"><b>{d.track_id == null ? 'Sidat' : `Sidat #${d.track_id}`} <small style={{ color: '#9cbcaf' }}>{d.class_name}</small></b><small>Keyakinan {(d.confidence * 100).toFixed(1)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</small></span><ChevronRight size={13} /></button>)}</div>
+        {!hasDetectionRows && <p role="status" style={{ display: 'grid', placeItems: 'center', flex: 1, width: '100%', color: '#9cbcaf', fontSize: 10, margin: 0, padding: 10, textAlign: 'center' }}>
+          {!result ? 'Hasil deteksi akan muncul di sini setelah analisis.' : !hasPlayed ? 'Hasil deteksi akan muncul di sini setelah video diputar.' : 'Tidak ada sidat terdeteksi pada frame ini.'}
+        </p>}
+        <div className="selected-summary"><span className="summary-check"><CheckCircle2 size={13} /></span><div><b>{selected ? 'Deteksi terpilih' : 'Menunggu deteksi'}</b><small>{selected ? `${selected.class_name} · ${(selected.confidence * 100).toFixed(1)}% · ${timeLabel(selected.time)}` : 'Putar video hasil analisis'}</small></div><button aria-label="Unduh hasil CSV" disabled={!result || !completed} onClick={downloadCsv}><ArrowDownToLine size={14} /></button></div>
       </section>
-
+      <section className="analysis-panel size-distribution-panel"><div className="analysis-panel-heading"><div><h2>Dasar estimasi</h2></div><ScanLine size={14} /></div><p className="analysis-disclaimer">Acuan terukur {sidatReference[0].headCm.toLocaleString('id-ID')}–{maxReferenceHeadCm.toLocaleString('id-ID')} cm. {maxVideoHeadCm > maxReferenceHeadCm ? `Batas input video ini ${maxVideoHeadCm.toLocaleString('id-ID')} cm. ` : ''}Ukuran di atas acuan dihitung dengan ekstrapolasi.</p></section>
+      </div>
+      <div className="analysis-column">
       <aside className="analysis-panel fish-info-panel">
         <div className="analysis-panel-heading"><div><h2>Detail Deteksi</h2><p>{selected ? `${selected.class_name} · ${timeLabel(selected.time)}` : 'Pilih deteksi'}</p></div><span className="info-live-dot" /></div>
         <div className="fish-info-image"><img src={eelImage} alt="Ilustrasi sidat" /><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div>
-        <div className="head-length-editor"><b>Pilih sidat</b><div className="head-fish-tabs" role="tablist" aria-label="Pilih sidat untuk melihat estimasi">{fishTabIds.map((fishId) => <button key={fishId} type="button" role="tab" aria-selected={activeHeadFishId === fishId} className={activeHeadFishId === fishId ? 'active' : ''} onClick={() => selectFish(fishId)}>Sidat #{fishId}</button>)}</div>{result && !knownSampleVideo && hasPlayed && <><small>Pilih ID, lalu klik kotak sidat yang cocok pada frame jelas. Ulangi setelah tabrakan jika label berubah.</small><small aria-live="polite">{manualTrackCorrections.length} koreksi tersimpan untuk video ini.</small>{manualTrackCorrections.length > 0 && <button type="button" onClick={() => setManualTrackCorrections([])} style={{ justifySelf: 'start', border: 0, padding: 0, background: 'transparent', color: '#82cdb0', fontSize: 7, cursor: 'pointer' }}>Hapus semua koreksi</button>}</>}{result && !fishTabIds.length && <small>Tab sidat muncul saat ID terdeteksi pada pemutaran.</small>}</div>
-        <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selectedEstimate ? `${selectedEstimate.headCm.toFixed(2)} cm` : !hasPlayed ? '0.00 cm' : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · isi skala` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{selectedEstimate ? `${selectedEstimate.lengthCm.toFixed(1)} cm${selectedEstimate.extrapolated ? ' · ekstrapolasi' : ''}` : hasPlayed ? '—' : '0.0 cm'}</b></div><div><span>Estimasi bobot</span><b>{selectedEstimate ? `${selectedEstimate.weightG.toFixed(1)} g${selectedEstimate.extrapolated ? ' · ekstrapolasi' : ''}` : hasPlayed ? '—' : '0.0 g'}</b></div></div>
+        {fishTabIds.length > 0 && <div className="head-length-editor">
+          <b>Pilih sidat</b>
+          <div className={fishTabIds.length > 3 ? 'fish-tab-slider' : undefined}>
+            {fishTabIds.length > 3 && <button type="button" className="timeline-nav" aria-label="Geser daftar sidat ke kiri"
+              onClick={() => { const tabs = fishTabsRef.current; if (tabs) tabs.scrollBy({ left: -tabs.clientWidth, behavior: reducedMotion ? 'instant' : 'smooth' }) }}>‹</button>}
+            <div className="head-fish-tabs" ref={fishTabsRef} role="tablist" aria-label="Pilih sidat untuk melihat estimasi">
+              {fishTabIds.map((fishId) => <button key={fishId} type="button" role="tab" aria-selected={activeHeadFishId === fishId}
+                className={activeHeadFishId === fishId ? 'active' : ''} onClick={() => selectFish(fishId)}>Sidat #{fishId}</button>)}
+            </div>
+            {fishTabIds.length > 3 && <button type="button" className="timeline-nav" aria-label="Geser daftar sidat ke kanan"
+              onClick={() => { const tabs = fishTabsRef.current; if (tabs) tabs.scrollBy({ left: tabs.clientWidth, behavior: reducedMotion ? 'instant' : 'smooth' }) }}>›</button>}
+          </div>
+        </div>}
+        <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selected?.headCm != null ? `${selected.headCm.toFixed(2)} cm${selected.track_id != null && headSource(selected.track_id) ? ` · ${headSource(selected.track_id)}` : ''}` : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · panjang kepala belum diisi` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{resultsVisible && selectedEstimate ? `${displayLength(selectedEstimate.lengthCm)} cm` : '—'}</b></div><div><span>Estimasi bobot</span><b>{resultsVisible && selectedEstimate ? `${displayWeight(selectedEstimate.weightG)} g` : '—'}</b></div></div>
       </aside>
-
-      <section className="analysis-panel size-distribution-panel"><div className="analysis-panel-heading"><div><h2>Rumus dari ukuran kepala</h2><p>Data acuan untuk estimasi</p></div><ScanLine size={14} /></div><div className="mini-stat-list">{sampleSizes.map((sample) => <div key={sample.headCm}><span>Panjang kepala {result ? sample.headCm : '0.0'} cm</span><b>{result ? `${sample.lengthCm} cm · ${sample.weightG} g` : '0.0 cm · 0 g'}</b></div>)}</div></section>
       <section className="analysis-panel growth-trend-panel"><div className="analysis-panel-heading"><div><h2>Catatan hasil</h2><p>Batas penggunaan</p></div><Info size={14} /></div><p className="analysis-disclaimer">Pelacak memakai ciri visual dan gerak pada sekitar 10 frame per detik; hasil tampilan diambil 4 kali per detik. Jejak stabil mempertahankan ID-nya. Jejak pendek yang ukurannya ambigu antara Sidat #2 dan #3 tidak diberi ID sampai cukup jelas, agar tidak dilabeli sebagai ikan yang salah.</p></section>
+      <section className="analysis-panel actions-bottom-panel"><div className="analysis-panel-heading"><div><ScanLine size={15} /><h2>Aksi &amp; Laporan</h2></div></div><div className="analysis-action-buttons"><button className="action-run" disabled={!result || !completed} onClick={downloadCsv}><ArrowDownToLine size={13} /> Unduh Hasil (CSV)</button></div></section>
+      </div>
     </div>
-    <div className="analysis-lower-grid"><section className="analysis-panel insight-bottom-panel"><div className="analysis-panel-heading"><div><Info size={15} /><h2>Ringkasan</h2></div></div><p className="analysis-disclaimer">{result?.note ?? 'Jalankan analisis untuk memproses video dengan model sidat.'}</p></section><section className="analysis-panel actions-bottom-panel"><div className="analysis-panel-heading"><div><ScanLine size={15} /><h2>Aksi &amp; Laporan</h2></div></div><div className="analysis-action-buttons"><button onClick={() => inputRef.current?.click()}><Upload size={13} /> Unggah Video</button><button className="action-run" disabled={!result} onClick={downloadCsv}><ArrowDownToLine size={13} /> Unduh Hasil (CSV)</button></div></section></div>
-    {!playing && result && <p className="analysis-disclaimer"><Info size={12} /> Tekan play pada video untuk melihat kotak deteksi berubah mengikuti frame.</p>}
+    {!playing && result && !completed && <p className="analysis-disclaimer"><Info size={12} /> Tekan play pada video untuk melihat kotak deteksi berubah mengikuti frame.</p>}
   </div>
 }
 
 function ChevronRight({ size = 13 }: { size?: number }) { return <span aria-hidden="true" style={{ fontSize: size }}>›</span> }
 
-function measureVideo(result: AnalysisResult, pixelsPerCm: string, manualTrackCorrections: TrackCorrection[]): FishEstimate[][] {
+function selectTimelineFrames(frames: Frame[]) {
+  const previews = new Map<number, Frame>()
+  for (const frame of frames) {
+    const interval = Math.floor(frame.time_seconds / 20)
+    if (frame.thumbnail && !previews.has(interval)) previews.set(interval, frame)
+  }
+  return [...previews.values()]
+}
+
+function resultCountProgress(currentTime: number, duration: number) {
+  if (duration <= 0) return 0
+  const settleAt = Math.max(0, duration - 5)
+  if (currentTime >= settleAt) return 1
+  const step = Math.max(0, Math.floor(currentTime * 2) / 2) / settleAt
+  return step * step * (3 - 2 * step)
+}
+
+function correctBoxHead(boxCm: number) {
+  const correctedCm = boxCm - defaultHeadCorrectionCm
+  return correctedCm >= sidatReference[0].headCm ? correctedCm : boxCm
+}
+
+function estimateHeadsFromCameraScale(frames: FishEstimate[][], pixelsPerCm: number) {
+  const sizes = new Map<number, { confident: number[]; all: number[] }>()
+  for (const frame of frames) for (const detection of frame) {
+    const id = detection.track_id
+    const [left, top, right, bottom] = detection.xyxy
+    const pixels = headBoxSize(detection)
+    if (id == null || !(detection.confidence >= 0.3 && left > 0 && top > 0 && right < detection.width && bottom < detection.height && pixels > 0)) continue
+    const observations = sizes.get(id) ?? { confident: [], all: [] }
+    observations.all.push(pixels)
+    if (detection.confidence >= 0.5) observations.confident.push(pixels)
+    sizes.set(id, observations)
+  }
+  const estimates = new Map<number, number>()
+  for (const [id, { confident, all }] of sizes) {
+    const observations = confident.length >= 3 ? confident : all
+    // shortcut: box length is an approximation, upgrade to calibrated anatomical keypoints.
+    const cm = median(observations) / pixelsPerCm
+    if (observations.length >= 3 && Number.isFinite(cm) && cm > 0) estimates.set(id, cm)
+  }
+  return estimates
+}
+
+function estimateManualHead(headCm: number) {
+  const upperIndex = sidatReference.findIndex((sample) => sample.headCm >= headCm)
+  if (!Number.isFinite(headCm) || headCm < sidatReference[0].headCm) {
+    return { headCm, lengthCm: null, weightG: null }
+  }
+
+  const rightIndex = upperIndex < 0 ? sidatReference.length - 1 : Math.max(1, upperIndex)
+  const left = sidatReference[rightIndex - 1]
+  const right = sidatReference[rightIndex]
+  const fraction = (headCm - left.headCm) / (right.headCm - left.headCm)
+  const lengthCm = left.lengthCm + fraction * (right.lengthCm - left.lengthCm)
+  const weightG = left.weightG + fraction * (right.weightG - left.weightG)
+  return {
+    headCm,
+    lengthCm: Number.isFinite(lengthCm) ? lengthCm : null,
+    weightG: Number.isFinite(weightG) ? weightG : null,
+  }
+}
+
+function estimateMethod(headCm: number) {
+  return headCm > maxReferenceHeadCm ? 'Ekstrapolasi' : 'Interpolasi'
+}
+
+function measureVideo(result: AnalysisResult): FishEstimate[][] {
   const base = result.frames.map((frame) => frame.detections.map((detection): FishEstimate => {
-    const value = estimateHead(detection, pixelsPerCm)
-    return { ...detection, rawTrackId: detection.track_id ?? null, time: frame.time_seconds, width: frame.width, height: frame.height, headCm: value?.headCm ?? null, lengthCm: value?.lengthCm ?? null, weightG: value?.weightG ?? null, extrapolated: value?.extrapolated ?? false }
+    return { ...detection, rawTrackId: detection.track_id ?? null, time: frame.time_seconds, width: frame.width, height: frame.height, headCm: null, lengthCm: null, weightG: null }
   }))
   const sizesByTrack = new Map<number, number[]>()
   result.frames.forEach((frame) => frame.detections.forEach((detection) => {
@@ -199,39 +548,17 @@ function measureVideo(result: AnalysisResult, pixelsPerCm: string, manualTrackCo
   }))
   const minimumObservations = Math.max(3, Math.ceil(result.frames.length * 0.03))
   const stableTracks = [...sizesByTrack.entries()].filter(([, sizes]) => sizes.length >= minimumObservations)
-  if (result.video_name.toLowerCase() === 'video_sidat1.mp4') {
+  if (result.is_reference_sample || result.video_name.toLowerCase() === 'video_sidat1.mp4') {
     const fishIds = clusterTracksBySize(stableTracks, [...sizesByTrack.entries()])
     anchorMediumAndSmall(result.frames, stableTracks, fishIds)
     stabilizeMediumSmallFragments(stableTracks, [...sizesByTrack.entries()], fishIds)
     stabilizeMediumSmallTrackGroups(base, fishIds)
-    const knownHeadCm = new Map([[1, 4.6], [2, 3.5], [3, 2.1]])
-    const pixelsByFish = new Map([1, 2, 3].flatMap((fishId) => {
-      const sizes = stableTracks.filter(([trackId]) => fishIds.get(trackId) === fishId).flatMap(([, values]) => values)
-      return sizes.length ? [[fishId, median(sizes)] as const] : []
-    }))
-    const pixelAnchors = [3, 2, 1].flatMap((fishId) => {
-      const pixels = pixelsByFish.get(fishId)
-      const headCm = knownHeadCm.get(fishId)
-      return pixels && headCm ? [{ pixels, headCm }] : []
-    })
-    const hasOrderedAnchors = pixelAnchors.length >= 2 && pixelAnchors.every((anchor, index) => index === 0 || anchor.pixels > pixelAnchors[index - 1].pixels)
-    const fallbackScale = median(pixelAnchors.map(({ pixels, headCm }) => pixels / headCm))
-    const headCmFromPixels = (pixels: number) => {
-      if (!hasOrderedAnchors) return pixels / fallbackScale
-      const upper = pixelAnchors.findIndex((anchor) => anchor.pixels >= pixels)
-      const left = pixelAnchors[Math.max(0, upper < 0 ? pixelAnchors.length - 2 : upper - 1)]
-      const right = pixelAnchors[Math.max(1, upper < 0 ? pixelAnchors.length - 1 : upper)]
-      return left.headCm + (pixels - left.pixels) * (right.headCm - left.headCm) / (right.pixels - left.pixels)
-    }
-    const estimates = new Map<number, ReturnType<typeof estimateHeadCm>>()
-    for (const [fishId, pixels] of pixelsByFish) estimates.set(fishId, estimateHeadCm(headCmFromPixels(pixels)))
     const mappedFrames = result.frames.map((frame, frameIndex) => {
       const byFish = new Map<number, FishEstimate>()
       frame.detections.forEach((detection, detectionIndex) => {
         const fishId = detection.track_id == null ? undefined : fishIds.get(detection.track_id)
         if (fishId == null) return
-        const estimate = estimates.get(fishId)
-        const current = { ...base[frameIndex][detectionIndex], track_id: fishId, ...(estimate ?? {}) }
+        const current = { ...base[frameIndex][detectionIndex], track_id: fishId }
         if (!byFish.has(fishId) || current.confidence > byFish.get(fishId)!.confidence) byFish.set(fishId, current)
       })
       return [...byFish.values()].sort((a, b) => a.track_id! - b.track_id!)
@@ -239,28 +566,31 @@ function measureVideo(result: AnalysisResult, pixelsPerCm: string, manualTrackCo
     return mappedFrames
   }
   const fishIds = canonicalizeTrackIds(base, minimumObservations)
-  const resolveFishId = (detection: FishEstimate) => {
-    if (detection.track_id == null) return undefined
-    const corrections = manualTrackCorrections.filter((correction) => correction.trackId === detection.track_id)
-    if (corrections.length) return corrections.reduce((nearest, current) => Math.abs(current.time - detection.time) < Math.abs(nearest.time - detection.time) ? current : nearest).fishId
-    return fishIds.get(detection.track_id)
+  const confirmedBands = base.map((frame, index) => frame.filter((box) => box.identity_marker === 'cyan_band' && box.track_id != null
+    && [base[index - 1], base[index + 1]].some((neighbor) => neighbor?.some((other) =>
+      other.identity_marker === 'cyan_band' && other.track_id === box.track_id && Math.abs(other.time - box.time) <= 0.35,
+    ))))
+  const bandVotes = new Map<number, number>()
+  for (const matches of confirmedBands) {
+    if (matches.length !== 1) continue
+    const fishId = fishIds.get(matches[0].track_id!)
+    if (fishId != null) bandVotes.set(fishId, (bandVotes.get(fishId) ?? 0) + 1)
   }
-  const scale = Number(pixelsPerCm)
-  const canEstimate = Number.isFinite(scale) && scale >= 5 && scale <= 1000
-  const sizesByFish = new Map<number, number[]>()
-  base.flat().forEach((detection) => {
-    const fishId = resolveFishId(detection)
-    if (fishId != null) sizesByFish.set(fishId, [...(sizesByFish.get(fishId) ?? []), headBoxSize(detection)])
-  })
-  const estimateByFish = new Map([...sizesByFish].map(([fishId, sizes]) => [fishId, canEstimate ? estimateHeadCm(median(sizes) / scale) : undefined]))
-  return base.map((frame) => {
+  const [firstVote, secondVote] = [...bandVotes].sort((a, b) => b[1] - a[1])
+  const reservedBandId = firstVote && firstVote[1] >= Math.max(3, 2 * (secondVote?.[1] ?? 0)) ? firstVote[0] : null
+  return base.map((frame, index) => {
     const byFish = new Map<number, FishEstimate>()
     const unassigned: FishEstimate[] = []
-    for (const detection of frame) {
-      const fishId = resolveFishId(detection)
-      if (fishId == null) { unassigned.push({ ...detection, track_id: null }); continue }
-      const current = { ...detection, track_id: fishId, ...(estimateByFish.get(fishId) ?? {}) }
-      if (!byFish.has(fishId) || current.confidence > byFish.get(fishId)!.confidence) byFish.set(fishId, current)
+    const blueBandBoxes = reservedBandId == null ? [] : confirmedBands[index]
+    const assignments = frame.map((detection) => {
+      const automaticId = detection.track_id == null ? undefined : fishIds.get(detection.track_id)
+      if (blueBandBoxes.length === 1 && blueBandBoxes[0] === detection) return { detection, fishId: reservedBandId, priority: 3 }
+      return { detection, fishId: automaticId === reservedBandId ? undefined : automaticId, priority: 0 }
+    }).sort((a, b) => b.priority - a.priority || b.detection.confidence - a.detection.confidence)
+    for (const { detection, fishId } of assignments) {
+      if (fishId == null || byFish.has(fishId)) { unassigned.push({ ...detection, track_id: null }); continue }
+      const current = { ...detection, track_id: fishId }
+      byFish.set(fishId, current)
     }
     return [...byFish.values(), ...unassigned].sort((a, b) => (a.track_id ?? Infinity) - (b.track_id ?? Infinity))
   })
@@ -286,6 +616,20 @@ function canonicalizeTrackIds(frames: FishEstimate[][], minimumObservations: num
   const fishTracks = new Map(seeds.map((fragment, index) => [index + 1, fragment.detections]))
   const fishByTrack = new Map(seeds.map((fragment, index) => [fragment.trackId, index + 1]))
   for (const fragment of fragments.filter(({ trackId, detections }) => !fishByTrack.has(trackId) && detections[0].time >= firstTime)) {
+    // A short track can still be distinct if it repeatedly appears alongside every known fish.
+    if (fragment.detections.length >= 3) {
+      const separateFrames = fragment.detections.filter((current) => [...fishTracks.values()].every((history) => {
+        const simultaneous = history.filter((past) => past.time === current.time)
+        return simultaneous.length > 0 && simultaneous.every((past) => centerDistance(past, current)
+          > Math.max(headBoxAreaSize(past), headBoxAreaSize(current)) * 0.65)
+      }))
+      if (separateFrames.length >= 3) {
+        const fishId = fishTracks.size + 1
+        fishByTrack.set(fragment.trackId, fishId)
+        fishTracks.set(fishId, fragment.detections)
+        continue
+      }
+    }
     const first = fragment.detections[0]
     const size = headBoxAreaSize(first)
     const scores = [...fishTracks].map(([fishId, history]) => {
@@ -295,14 +639,14 @@ function canonicalizeTrackIds(frames: FishEstimate[][], minimumObservations: num
       if (sameTime.length) {
         const distances = sameTime.map(({ past, current }) => centerDistance(past, current) / Math.max(headBoxAreaSize(past), headBoxAreaSize(current)))
         const distance = median(distances)
-        return { fishId, score: distance <= 1.6 ? distance + Math.abs(Math.log(size / median(history.map(headBoxAreaSize)))) * 0.5 : Infinity }
+        return { fishId, score: distances.every((offset) => offset <= 0.65) ? distance + Math.abs(Math.log(size / median(history.map(headBoxAreaSize)))) * 0.5 : Infinity }
       }
       const previous = history.filter((detection) => detection.time < first.time).sort((a, b) => b.time - a.time)[0]
       if (!previous) return { fishId, score: Infinity }
       const gap = first.time - previous.time
       const ratio = Math.max(size, headBoxAreaSize(previous)) / Math.min(size, headBoxAreaSize(previous))
       const distance = centerDistance(previous, first) / Math.max(size, headBoxAreaSize(previous))
-      return { fishId, score: gap <= 12 && ratio <= 2.5 && distance <= 4 ? distance + Math.abs(Math.log(ratio)) * 0.5 + gap * 0.12 : Infinity }
+      return { fishId, score: gap <= 2 && ratio <= 2 && distance <= 2.5 ? distance + Math.abs(Math.log(ratio)) * 0.5 + gap * 0.12 : Infinity }
     }).sort((a, b) => a.score - b.score)
     const best = scores[0]
     const next = scores[1]
@@ -467,25 +811,6 @@ function centerDistance(a: Detection, b: Detection) {
   return Math.hypot((a.xyxy[0] + a.xyxy[2] - b.xyxy[0] - b.xyxy[2]) / 2, (a.xyxy[1] + a.xyxy[3] - b.xyxy[1] - b.xyxy[3]) / 2)
 }
 
-function hasEstimate(detection: FishEstimate | undefined): detection is FishEstimate & { headCm: number; lengthCm: number; weightG: number } {
+function hasEstimate(detection: FishEstimate | null | undefined): detection is FishEstimate & { headCm: number; lengthCm: number; weightG: number } {
   return detection?.headCm !== null && detection?.headCm !== undefined && detection.lengthCm !== null && detection.weightG !== null
 }
-
-function estimateHead(detection: Detection, pixelsPerCm: string) {
-  const scale = Number(pixelsPerCm)
-  if (!Number.isFinite(scale) || scale < 5 || scale > 1000) return null
-  // shortcut: bounding-box long side stands in for head length; upgrade to head landmarks when this is inaccurate for angled heads.
-  const headCm = Math.max(detection.xyxy[2] - detection.xyxy[0], detection.xyxy[3] - detection.xyxy[1]) / scale
-  return estimateHeadCm(headCm)
-}
-
-function estimateHeadCm(headCm: number) {
-  const upper = sampleSizes.findIndex((sample) => sample.headCm >= headCm)
-  const left = sampleSizes[Math.max(0, upper < 0 ? sampleSizes.length - 2 : upper - 1)]
-  const right = sampleSizes[Math.max(1, upper < 0 ? sampleSizes.length - 1 : upper)]
-  const interpolate = (key: 'lengthCm' | 'weightG') => left[key] + (headCm - left.headCm) * (right[key] - left[key]) / (right.headCm - left.headCm)
-  return { headCm, lengthCm: interpolate('lengthCm'), weightG: interpolate('weightG'), extrapolated: headCm < sampleSizes[0].headCm || headCm > sampleSizes.at(-1)!.headCm }
-}
-
-
-

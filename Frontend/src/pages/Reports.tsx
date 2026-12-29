@@ -1,12 +1,49 @@
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { Download, TrendingUp } from 'lucide-react'
+import { Download } from 'lucide-react'
+import { downloadAnalysisCsv, summarizeFish, type HistoryEntry } from '../data/analysisHistory'
 import { PageHeader } from './components/PageHeader'
 
-const weekly = [{day:'Mon',fish:34,weight:28},{day:'Tue',fish:48,weight:35},{day:'Wed',fish:40,weight:32},{day:'Thu',fish:62,weight:44},{day:'Fri',fish:54,weight:42},{day:'Sat',fish:76,weight:58},{day:'Sun',fish:68,weight:52}]
+const number = new Intl.NumberFormat('id-ID', { maximumFractionDigits: 1 })
+const dateLabel = new Intl.DateTimeFormat('id-ID', { day: 'numeric', month: 'short' })
 
-export function Reports() {
-  return <div className="page-view"><PageHeader eyebrow="FARM PERFORMANCE" title="Reports" description="Track growth trends and fish detection activity." action={<button className="secondary-button"><Download size={15} /> Export report</button>} />
-    <div className="report-kpis"><div><small>FISH DETECTED</small><b>1,284</b><span><TrendingUp size={13} /> 12.8% this month</span></div><div><small>AVG. LENGTH</small><b>64.2 <em>cm</em></b><span><TrendingUp size={13} /> 4.3% this month</span></div><div><small>AVG. WEIGHT</small><b>265 <em>g</em></b><span><TrendingUp size={13} /> 6.1% this month</span></div></div>
-    <section className="simple-panel report-chart"><div className="panel-title"><div><h2>Detection overview</h2><p>Fish detected each day this week</p></div><span className="chart-legend"><i /> Fish detected</span></div><ResponsiveContainer width="100%" height={260}><BarChart data={weekly} margin={{left:-18,right:8,top:16,bottom:0}}><CartesianGrid vertical={false} stroke="#edf1f5" /><XAxis dataKey="day" tickLine={false} axisLine={false} tick={{fill:'#8c96a4',fontSize:12}} dy={10} /><YAxis tickLine={false} axisLine={false} tick={{fill:'#8c96a4',fontSize:12}} /><Tooltip cursor={{fill:'#0d3c32'}} contentStyle={{borderRadius:8,borderColor:'#24554a',background:'#092b27',color:'#e6fff4',fontSize:12}} /><Bar dataKey="fish" fill="#31a985" radius={[6,6,0,0]} barSize={29} /></BarChart></ResponsiveContainer></section>
-  </div>
+export function Reports({ history, historyStatus }: { history: HistoryEntry[]; historyStatus: 'loading' | 'ready' | 'error' }) {
+  const totals = summarizeFish(history.flatMap(({ fish }) => fish))
+  const totalsByDate = new Map<string, number>()
+  for (const entry of history) {
+    const day = new Date(entry.completedAt).toDateString()
+    totalsByDate.set(day, (totalsByDate.get(day) ?? 0) + entry.fish.length)
+  }
+  const today = new Date()
+  const weekly = Array.from({ length: 7 }, (_, index) => {
+    const date = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 6 + index)
+    return { day: dateLabel.format(date), fish: totalsByDate.get(date.toDateString()) ?? 0 }
+  })
+
+  return (
+    <div className="page-view">
+      <PageHeader title="Laporan Analisis" description="Ringkasan hasil analisis video yang tersimpan di akun ini." action={
+        <button type="button" className="secondary-button" disabled={!history.length} onClick={() => downloadAnalysisCsv(history, 'laporan-analisis-sidat.csv')}><Download size={15} /> Unduh laporan CSV</button>
+      } />
+      {historyStatus !== 'ready' && <p className="history-empty" role="status">{historyStatus === 'loading' ? 'Memuat riwayat analisis…' : 'Riwayat analisis gagal dimuat. Muat ulang halaman untuk mencoba lagi.'}</p>}
+      <div className="report-kpis">
+        <div><small>SIDAT TERLACAK</small><b>{number.format(totals.fishCount)} <em>ekor</em></b></div>
+        <div><small>RATA-RATA PANJANG</small><b>{number.format(totals.length)} <em>cm</em></b></div>
+        <div><small>RATA-RATA BOBOT</small><b>{number.format(totals.weight)} <em>g</em></b></div>
+      </div>
+      <section className="simple-panel report-chart">
+        <div className="panel-title"><div><h2>Deteksi Harian</h2><p>Jumlah sidat terlacak dari analisis yang selesai dalam 7 hari terakhir</p></div><span className="chart-legend"><i /> Sidat terlacak</span></div>
+        {history.length > 0 ? (
+          <ResponsiveContainer width="100%" height={260}>
+            <BarChart data={weekly} margin={{ left: -18, right: 8, top: 16, bottom: 0 }}>
+              <CartesianGrid vertical={false} stroke="#edf1f5" />
+              <XAxis dataKey="day" tickLine={false} axisLine={false} tick={{ fill: '#8c96a4', fontSize: 12 }} dy={10} />
+              <YAxis allowDecimals={false} tickLine={false} axisLine={false} tick={{ fill: '#8c96a4', fontSize: 12 }} />
+              <Tooltip cursor={{ fill: '#0d3c32' }} contentStyle={{ borderRadius: 8, borderColor: '#24554a', background: '#092b27', color: '#e6fff4', fontSize: 12 }} />
+              <Bar dataKey="fish" name="Sidat terlacak" fill="#31a985" radius={[6, 6, 0, 0]} barSize={29} />
+            </BarChart>
+          </ResponsiveContainer>
+        ) : historyStatus === 'ready' && <p className="history-empty">Belum ada analisis selesai untuk ditampilkan.</p>}
+      </section>
+    </div>
+  )
 }

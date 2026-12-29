@@ -3,7 +3,7 @@
   import * as THREE from 'three'
   import eelImage from '../../assets/eel-banner-v4.png'
 
-  let { onAnalyzeVideo, onReports, onInsight }: { onAnalyzeVideo: () => void; onReports: () => void; onInsight: () => void } = $props()
+  let { onAnalyzeVideo, onReports, onInsight, length, weight, confidence, sizeSource }: { onAnalyzeVideo: () => void; onReports: () => void; onInsight: () => void; length?: string; weight?: string; confidence?: string; sizeSource?: string } = $props()
   let canvas: HTMLCanvasElement
 
   onMount(() => {
@@ -73,20 +73,20 @@
   <div class="hero-copy">
     <span class="hero-eyebrow"><i></i> AQUACULTURE INTELLIGENCE</span>
     <h2>Monitoring &amp; Analisis<br />Budidaya Sidat dengan <em>AI</em></h2>
-    <p>Deteksi populasi, ukur pertumbuhan, pantau kesehatan,<br />dan jaga kualitas air secara real-time.</p>
+    <p>Deteksi sidat dari video, lihat estimasi ukuran,<br />dan pantau riwayat analisis.</p>
     <div class="hero-actions">
       <button class="hero-primary" onclick={onAnalyzeVideo}><span>▶</span> Analisis Video</button>
       <button class="hero-secondary" onclick={onReports}><span>▤</span> Lihat Laporan</button>
-      <button class="hero-secondary insight-button" onclick={onInsight}><span>✧</span> Insight AI ✨</button>
+      <button class="hero-secondary insight-button" onclick={onInsight}><span>✧</span> Insight Analisis</button>
     </div>
   </div>
   <aside class="hero-detection">
-    <div class="detection-heading"><b><i></i> Hasil Deteksi Terbaru</b><span><i></i> Real-time</span></div>
+    <div class="detection-heading"><b><i></i> Hasil Deteksi Terbaru</b></div>
     <div class="detection-content">
       <div class="detection-fish" aria-hidden="true"><svg viewBox="0 0 100 60"><path d="M15 30c14-19 43-22 62-5l15-12v34L77 35c-19 17-48 14-62-5Z"/><circle cx="29" cy="26" r="2"/></svg></div>
-      <dl><div><dt>Panjang Rata-rata</dt><dd>64.2 <small>cm</small></dd></div><div><dt>Berat Rata-rata</dt><dd>265 <small>g</small></dd></div><div><dt>Keyakinan AI</dt><dd class="mint-text">98.7%</dd></div></dl>
+      <dl><div><dt>Panjang Rata-rata</dt><dd>{length ?? "—"}{#if length} <small>cm</small>{/if}</dd></div><div><dt>Berat Rata-rata</dt><dd>{weight ?? "—"}{#if weight} <small>g</small>{/if}</dd></div><div><dt>Keyakinan AI</dt><dd class="mint-text">{confidence ? confidence + "%" : "—"}</dd></div></dl>
     </div>
-    <div class="detection-health"><span>✓</span> Kondisi Budidaya <b>Optimal</b></div>
+    {#if sizeSource}<small class="latest-size-source">{sizeSource}</small>{/if}
   </aside>
 </section>
 
@@ -111,16 +111,30 @@
   .hero-detection{position:absolute;z-index:2;left:67%;top:14px;width:262px;padding:9px 11px 8px;border:1px solid rgba(131,255,204,.5);border-radius:12px;background:rgba(0,65,51,.82);backdrop-filter:blur(8px);box-shadow:0 10px 24px rgba(0,35,28,.2)}
   .detection-heading{display:flex;align-items:center;justify-content:space-between;font-size:10px;color:#edfff7}
   .detection-heading>b{display:flex;align-items:center;gap:6px}.detection-heading>b i{width:6px;height:6px}
-  .detection-heading>span{padding:3px 6px;border-radius:8px;background:rgba(45,220,131,.17);color:#a4ffd1;font-size:8px;text-transform:none}
-  .detection-heading>span i{display:inline-block;width:5px;height:5px;margin-right:3px;border-radius:50%;background:#14d879}
+  .latest-size-source{display:block;margin-top:4px;color:#b9e4d6;font-size:9px}
   .detection-content{display:flex;align-items:center;gap:12px;padding:6px 0}
   .detection-fish{width:82px;height:48px;display:grid;place-items:center;border:1px solid rgba(60,228,167,.36);border-radius:8px;background:radial-gradient(ellipse,rgba(50,255,192,.23),rgba(0,75,60,.48))}
   .detection-fish svg{width:55px;fill:#48e8bd;filter:drop-shadow(0 0 6px #21ffc2)}
   .detection-fish circle{fill:#064e43}
   dl{margin:0;flex:1}dl div{display:flex;justify-content:space-between;gap:8px;margin:4px 0;font-size:9.5px}dt{color:#c7e8dc}dd{margin:0;font-weight:800;color:#fff}dd small{font-weight:500;color:#b9e4d6}.mint-text{color:#64ffae}
-  .detection-health{border-top:1px solid rgba(185,255,221,.17);padding-top:6px;display:flex;align-items:center;gap:6px;color:#c5eddf;font-size:9.5px}
-  .detection-health span{display:grid;place-items:center;width:14px;height:14px;border-radius:50%;background:#35dfa0;color:#00563f;font-weight:900}.detection-health b{margin-left:auto;color:#8cf4c1}
-  @media(max-width:1000px){.hero-detection{left:auto;right:14px}.hero-copy{left:20px}.hero-copy h2{font-size:19px}}
-  @media(max-width:700px){.aquaculture-hero{height:230px;border-radius:13px}.hero-background{object-position:30% center}.hero-shade{background:linear-gradient(90deg,rgba(0,50,43,.96),rgba(0,63,50,.72) 68%,rgba(0,70,53,.36))}.hero-copy{top:15px;left:15px}.hero-copy h2{font-size:19px;margin:7px 0 4px}.hero-copy p{font-size:9px}.hero-actions{margin-top:8px}.hero-actions button{height:25px;padding:0 8px;font-size:8px}.hero-detection{left:auto;right:12px;top:auto;bottom:10px;width:220px;padding:7px 9px}.detection-content{padding:5px 0}.detection-fish{width:55px;height:36px}.detection-fish svg{width:42px}.detection-health{padding-top:4px}.hero-fish-canvas{left:28%;width:72%}}
-  @media(max-width:380px){.hero-detection{width:198px;right:8px}.insight-button{display:none}.hero-copy p br{display:none}.hero-copy p{max-width:205px}}
+  @media (max-width: 1199px), (max-width: 1366px) and (pointer: coarse) {
+    .aquaculture-hero{display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);align-items:center;gap:16px;height:auto;padding:18px}
+    .hero-copy,.hero-detection{position:relative;inset:auto;min-width:0}
+    .hero-copy h2{font-size:clamp(21px,3vw,30px);line-height:1.12;margin:9px 0 6px}
+    .hero-copy p{font-size:12px}
+    .hero-actions{flex-wrap:wrap;gap:6px;margin-top:12px}
+    .hero-actions button{height:auto;min-height:36px;font-size:11px}
+    .hero-detection{width:100%;max-width:300px;justify-self:end}
+    .detection-heading,dl div{font-size:11px}
+    .detection-fish{width:54px;height:40px;flex:none}
+    .detection-fish svg{width:39px}
+  }
+  @media (max-width: 700px) {
+    .aquaculture-hero{grid-template-columns:minmax(0,1fr);gap:14px;padding:15px}
+    .hero-background{object-position:30% center}
+    .hero-shade{background:linear-gradient(110deg,#00322bf5,#003f32ae)}
+    .hero-detection{max-width:none;justify-self:stretch}
+    .hero-actions button{min-height:40px}
+    .hero-copy p br{display:none}
+  }
 </style>

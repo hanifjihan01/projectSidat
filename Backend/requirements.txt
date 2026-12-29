@@ -3,3 +3,6 @@ uvicorn[standard]
 python-multipart
 ultralytics
 opencv-python-headless
+psycopg[binary]>=3.2,<4
+argon2-cffi>=23,<27
+python-dotenv

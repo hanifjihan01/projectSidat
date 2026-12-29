@@ -1,13 +1,22 @@
 import base64
+import filecmp
 import os
 import tempfile
 from pathlib import Path
+from uuid import uuid4
 
 import cv2
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
-from ultralytics import YOLO
+from fastapi.staticfiles import StaticFiles
+
+if __package__:
+    from .auth import origins, require_session, router as auth_router
+    from .history import router as history_router
+else:
+    from auth import origins, require_session, router as auth_router
+    from history import router as history_router
 
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
@@ -21,10 +30,13 @@ ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv"}
 app = FastAPI(title="Sidat Video Analysis API")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=origins,
+    allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"],
 )
+app.include_router(auth_router)
+app.include_router(history_router)
 model = None
 
 
@@ -34,6 +46,8 @@ def get_model():
         if not MODEL_PATH.is_file():
             raise HTTPException(status_code=503, detail=f"Model file not found: {MODEL_PATH}")
         try:
+            from ultralytics import YOLO
+
             model = YOLO(str(MODEL_PATH))
         except Exception as exc:
             raise HTTPException(status_code=503, detail=f"Could not load model: {exc}") from exc
@@ -45,7 +59,7 @@ def health():
     return {"status": "ok", "model_ready": MODEL_PATH.is_file()}
 
 
-@app.post("/analyze")
+@app.post("/analyze", dependencies=[Depends(require_session)])
 async def analyze_video(video: UploadFile = File(...)):
     suffix = Path(video.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
@@ -69,23 +83,59 @@ async def analyze_video(video: UploadFile = File(...)):
             temp_path.unlink(missing_ok=True)
 
 
-@app.post("/analyze-sample")
+@app.post("/analyze-sample", dependencies=[Depends(require_session)])
 def analyze_sample_video():
     if not SAMPLE_VIDEO_PATH.is_file():
         raise HTTPException(status_code=404, detail="Sample video video_sidat1.mp4 was not found in the project folder")
     return analyze_path(SAMPLE_VIDEO_PATH, SAMPLE_VIDEO_PATH.name)
 
 
-@app.get("/sample-video")
+@app.get("/sample-video", dependencies=[Depends(require_session)])
 def get_sample_video():
     if not SAMPLE_VIDEO_PATH.is_file():
         raise HTTPException(status_code=404, detail="Sample video video_sidat1.mp4 was not found in the project folder")
     return FileResponse(SAMPLE_VIDEO_PATH, media_type="video/mp4", filename=SAMPLE_VIDEO_PATH.name)
 
 
+def mark_blue_band(frame, boxes):
+    if not boxes:
+        return
+    mask = cv2.inRange(cv2.cvtColor(frame, cv2.COLOR_BGR2HSV), (77, 42, 85), (106, 150, 225))
+    coordinates = [box["xyxy"] for box in boxes]
+    matches = horizontal_band_matches(mask, coordinates)
+    if len(matches) == 1:
+        boxes[matches.pop()]["identity_marker"] = "cyan_band"
+
+
+def horizontal_band_matches(mask, coordinates):
+    _, _, stats, centers = cv2.connectedComponentsWithStats(mask)
+    matches = set()
+    for (_, _, width, height, area), (x, y) in zip(stats[1:], centers[1:]):
+        # shortcut: this signature covers a visible cyan band; other markers need their own visual evidence.
+        if min(width, height) < 4 or width < 2 * height or area < width * height * 0.25:
+            continue
+        candidates = []
+        for index, (left, top, right, bottom) in enumerate(coordinates):
+            size = max(right - left, bottom - top)
+            if not 0.15 * size <= width <= 0.5 * size or height > 0.14 * size:
+                continue
+            # A horizontal band must line up with the axis of a mostly vertical head.
+            if bottom - top < 1.2 * (right - left) or abs(x - (left + right) / 2) > 0.26 * size:
+                continue
+            distance = abs(y - (top + bottom) / 2) / size
+            if 0.55 <= distance <= 1.35:
+                candidates.append((distance, index))
+        candidates.sort()
+        if candidates and (len(candidates) == 1 or candidates[1][0] - candidates[0][0] >= 0.35):
+            matches.add(candidates[0][1])
+    return matches
+
+
 def analyze_path(video_path: Path, video_name: str):
     detector = get_model()
-    tracker_path = TRACKER_PATH if video_name.lower() == SAMPLE_VIDEO_PATH.name.lower() else UPLOAD_TRACKER_PATH
+    is_reference_sample = SAMPLE_VIDEO_PATH.is_file() and filecmp.cmp(video_path, SAMPLE_VIDEO_PATH, shallow=False)
+    tracker_path = TRACKER_PATH if is_reference_sample or video_name.lower() == SAMPLE_VIDEO_PATH.name.lower() else UPLOAD_TRACKER_PATH
+    image_size = 512 if tracker_path == TRACKER_PATH else 960
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise HTTPException(status_code=400, detail="Could not read video")
@@ -105,7 +155,7 @@ def analyze_path(video_path: Path, video_name: str):
             ok, frame = capture.read()
             if not ok:
                 break
-            result = detector.track(frame, persist=True, tracker=str(tracker_path), conf=0.05, iou=0.3, imgsz=512, verbose=False)[0]
+            result = detector.track(frame, persist=True, tracker=str(tracker_path), conf=0.05, iou=0.3, imgsz=image_size, verbose=False)[0]
             if frame_index >= next_output:
                 boxes = []
                 if result.boxes is not None:
@@ -118,6 +168,8 @@ def analyze_path(video_path: Path, video_name: str):
                             "xyxy": [round(float(value), 1) for value in box.xyxy[0].tolist()],
                             "track_id": int(box.id[0]) if box.id is not None else None,
                         })
+                if tracker_path == UPLOAD_TRACKER_PATH:
+                    mark_blue_band(frame, boxes)
                 preview_scale = min(160 / frame.shape[1], 90 / frame.shape[0], 1)
                 preview = cv2.resize(frame, (max(1, round(frame.shape[1] * preview_scale)), max(1, round(frame.shape[0] * preview_scale))), interpolation=cv2.INTER_AREA)
                 encoded_ok, encoded_preview = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 55])
@@ -129,6 +181,8 @@ def analyze_path(video_path: Path, video_name: str):
             frame_index += track_step
         return {
             "video_name": video_name,
+            "run_id": str(uuid4()),
+            "is_reference_sample": is_reference_sample,
             "duration_seconds": round(frame_count / fps, 2),
             "sampled_frames": len(frames),
             "frames": frames,
@@ -136,3 +190,8 @@ def analyze_path(video_path: Path, video_name: str):
         }
     finally:
         capture.release()
+
+
+web_dir = os.getenv("SIDAT_WEB_DIR")
+if web_dir:
+    app.mount("/", StaticFiles(directory=web_dir, html=True), name="sidatvision-web")
