@@ -2,6 +2,7 @@
   import { onMount } from 'svelte'
   import * as THREE from 'three'
   import eelImage from '../../assets/eel-banner-v4.png'
+  import mobileEelImage from '../../assets/eel-banner-mobile.webp'
 
   let { onAnalyzeVideo, onReports, onInsight, length, weight, confidence, sizeSource }: { onAnalyzeVideo: () => void; onReports: () => void; onInsight: () => void; length?: string; weight?: string; confidence?: string; sizeSource?: string } = $props()
   let canvas: HTMLCanvasElement
@@ -67,7 +68,10 @@
 </script>
 
 <section class="aquaculture-hero">
-  <img class="hero-background" src={eelImage} alt="Sidat berenang di kolam budidaya" />
+  <picture class="hero-background">
+    <source media="(max-width: 700px)" srcset={mobileEelImage} />
+    <img src={eelImage} alt="Sidat berenang di kolam budidaya" />
+  </picture>
   <div class="hero-shade"></div>
   <canvas bind:this={canvas} class="hero-fish-canvas" aria-hidden="true"></canvas>
   <div class="hero-copy">
@@ -93,7 +97,7 @@
 <style>
   .aquaculture-hero{height:182px;position:relative;isolation:isolate;overflow:hidden;border-radius:17px;background:#075947;color:#fff;box-shadow:0 12px 26px rgba(10,81,64,.13)}
   .hero-background,.hero-shade{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;z-index:-2}
-  .hero-background{object-position:center 50%}
+  .hero-background img{display:block;width:100%;height:100%;object-fit:cover;object-position:center 50%}
   .hero-shade{z-index:-1;background:linear-gradient(90deg,rgba(0,42,40,.88) 0%,rgba(0,47,44,.76) 37%,rgba(0,53,45,.18) 76%,rgba(0,48,42,.12))}
   .hero-fish-canvas{position:absolute;inset:0 0 0 36%;width:64%;height:100%;pointer-events:none;opacity:.28;z-index:0}
   .hero-copy{position:absolute;left:20px;top:14px;z-index:1}
@@ -131,9 +135,11 @@
   }
   @media (max-width: 700px) {
     .aquaculture-hero{grid-template-columns:minmax(0,1fr);gap:14px;padding:15px}
-    .hero-background{object-position:30% center}
+    .hero-background{position:relative;inset:auto;grid-row:2;z-index:0;height:auto;aspect-ratio:3/1;overflow:hidden;border-radius:10px}
+    .hero-fish-canvas{visibility:hidden}
     .hero-shade{background:linear-gradient(110deg,#00322bf5,#003f32ae)}
-    .hero-detection{max-width:none;justify-self:stretch}
+    .hero-copy{grid-row:1}
+    .hero-detection{grid-row:3;max-width:none;justify-self:stretch}
     .hero-actions button{min-height:40px}
     .hero-copy p br{display:none}
   }
