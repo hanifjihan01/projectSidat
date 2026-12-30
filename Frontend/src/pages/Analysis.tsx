@@ -88,8 +88,9 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   })).sort((a, b) => a.trackId - b.trackId)
   const activeFrame = result?.frames.reduce<Frame | undefined>((nearest, frame) => !nearest || Math.abs(frame.time_seconds - currentTime) < Math.abs(nearest.time_seconds - currentTime) ? frame : nearest, undefined)
   const activeFrameIndex = activeFrame && result ? result.frames.indexOf(activeFrame) : -1
-  const initialPreview = !hasPlayed && firstFrame?.thumbnail
-    ? `data:image/jpeg;base64,${firstFrame.thumbnail}`
+  const previewFrame = markingRuler ? activeFrame : !hasPlayed ? firstFrame : undefined
+  const framePreview = previewFrame?.thumbnail
+    ? `data:image/jpeg;base64,${previewFrame.thumbnail}`
     : null
   const timelineFrames = useMemo(() => selectTimelineFrames(result?.frames ?? []), [result])
   const previousPreview = timelineFrames.findLast((frame) => frame.time_seconds < currentTime - 0.05)
@@ -328,7 +329,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         {result && <>
           <div className="analysis-video" style={{ aspectRatio: `${firstFrame?.width ?? videoSize.width} / ${firstFrame?.height ?? videoSize.height}`, height: fullscreenSize?.height ?? 'auto', width: fullscreenSize?.width }}>
             <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
-              style={{ visibility: initialPreview ? 'hidden' : undefined, pointerEvents: 'none' }}
+              style={{ visibility: framePreview ? 'hidden' : undefined, pointerEvents: 'none' }}
               onPlay={(event) => {
                 if (needsScale) {
                   event.currentTarget.pause()
@@ -375,7 +376,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                 setVideoSize({ width: video.videoWidth || 16, height: video.videoHeight || 9 })
                 setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0)
               }} />
-            {initialPreview && <img className="analysis-video-media" src={initialPreview} alt="Frame awal video untuk acuan skala" style={{ objectFit: 'fill', pointerEvents: 'none' }} />}
+            {framePreview && <img className="analysis-video-media" src={framePreview} alt="Cuplikan video untuk acuan skala" style={{ objectFit: 'fill', pointerEvents: 'none' }} />}
             <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
               {displayDetections.map((d, index) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: 'pointer' }} onClick={() => selectDetectionBox(d, index)} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</text></g> })}
             </svg>

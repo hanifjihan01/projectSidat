@@ -194,4 +194,8 @@ def analyze_path(video_path: Path, video_name: str):
 
 web_dir = os.getenv("SIDAT_WEB_DIR")
 if web_dir:
+    @app.get("/", include_in_schema=False)
+    def web_entry():
+        return FileResponse(Path(web_dir) / "index.html", headers={"Cache-Control": "no-cache"})
+
     app.mount("/", StaticFiles(directory=web_dir, html=True), name="sidatvision-web")
