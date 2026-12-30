@@ -177,8 +177,15 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     try {
       const body = sample ? undefined : (() => { const form = new FormData(); if (file) form.append('video', file); return form })()
       const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
-      const data = await response.json()
-      if (!response.ok) throw new Error(data.detail || 'Video gagal diproses')
+      const data = await response.json().catch(() => null)
+      if (!response.ok || !data) {
+        const message = response.status === 413
+          ? 'Ukuran video melebihi batas unggahan.'
+          : response.status >= 500
+            ? 'Server belum bisa menyelesaikan analisis. Tunggu sebentar lalu coba lagi. Jika masih gagal, coba klip yang lebih pendek.'
+            : 'Video gagal diproses.'
+        throw new Error(typeof data?.detail === 'string' ? data.detail : message)
+      }
       setResult(data)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Backend tidak dapat dihubungi.')

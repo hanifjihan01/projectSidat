@@ -3,6 +3,7 @@ import filecmp
 import os
 import tempfile
 from pathlib import Path
+from threading import Lock
 from uuid import uuid4
 
 import cv2
@@ -10,6 +11,7 @@ from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 if __package__:
     from .auth import origins, require_session, router as auth_router
@@ -38,6 +40,7 @@ app.add_middleware(
 app.include_router(auth_router)
 app.include_router(history_router)
 model = None
+analysis_lock = Lock()
 
 
 def get_model():
@@ -76,7 +79,7 @@ async def analyze_video(video: UploadFile = File(...)):
                     raise HTTPException(status_code=413, detail="Video exceeds 500 MB")
                 temp.write(chunk)
 
-        return analyze_path(temp_path, video.filename or temp_path.name)
+        return await run_in_threadpool(analyze_path, temp_path, video.filename or temp_path.name)
     finally:
         await video.close()
         if temp_path is not None:
@@ -132,6 +135,16 @@ def horizontal_band_matches(mask, coordinates):
 
 
 def analyze_path(video_path: Path, video_name: str):
+    # Both routes share one stateful tracker.
+    if not analysis_lock.acquire(blocking=False):
+        raise HTTPException(status_code=503, detail="Server sedang menganalisis video lain. Coba lagi setelah proses selesai.")
+    try:
+        return track_video(video_path, video_name)
+    finally:
+        analysis_lock.release()
+
+
+def track_video(video_path: Path, video_name: str):
     detector = get_model()
     is_reference_sample = SAMPLE_VIDEO_PATH.is_file() and filecmp.cmp(video_path, SAMPLE_VIDEO_PATH, shallow=False)
     tracker_path = TRACKER_PATH if is_reference_sample or video_name.lower() == SAMPLE_VIDEO_PATH.name.lower() else UPLOAD_TRACKER_PATH
