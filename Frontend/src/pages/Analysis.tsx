@@ -88,6 +88,9 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   })).sort((a, b) => a.trackId - b.trackId)
   const activeFrame = result?.frames.reduce<Frame | undefined>((nearest, frame) => !nearest || Math.abs(frame.time_seconds - currentTime) < Math.abs(nearest.time_seconds - currentTime) ? frame : nearest, undefined)
   const activeFrameIndex = activeFrame && result ? result.frames.indexOf(activeFrame) : -1
+  const initialPreview = !hasPlayed && firstFrame?.thumbnail
+    ? `data:image/jpeg;base64,${firstFrame.thumbnail}`
+    : null
   const timelineFrames = useMemo(() => selectTimelineFrames(result?.frames ?? []), [result])
   const previousPreview = timelineFrames.findLast((frame) => frame.time_seconds < currentTime - 0.05)
   const nextPreview = timelineFrames.find((frame) => frame.time_seconds > currentTime + 0.05)
@@ -290,7 +293,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
             </div>
           </form>
           {scaleError && <p role="alert">{scaleError}</p>}
-          {markingRuler && <p role="status">Klik ujung {rulerStart ? 'kedua' : 'pertama'} lebar pada video.</p>}
+          {markingRuler && <p role="status">Tandai titik {rulerStart ? 'kedua' : 'pertama'} pada gambar video.</p>}
         </details>}
         {result && !activeCameraScale && <p className="analysis-disclaimer">Kotak deteksi terbaca dalam piksel. Aktifkan skala penggaris agar kepala otomatis diperkirakan dalam cm.</p>}
         {result && <Modal.Root opened={active && scalePromptOpened} onClose={() => setScalePromptOpened(false)} centered size={400}
@@ -323,8 +326,9 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </Modal.Root>}
         {error && <p role="alert" style={{ color: '#ff6b6b', margin: '8px 0' }}>{error}</p>}
         {result && <>
-          <div className="analysis-video" style={{ aspectRatio: `${videoSize.width} / ${videoSize.height}`, height: fullscreenSize?.height ?? 'auto', width: fullscreenSize?.width }}>
+          <div className="analysis-video" style={{ aspectRatio: `${firstFrame?.width ?? videoSize.width} / ${firstFrame?.height ?? videoSize.height}`, height: fullscreenSize?.height ?? 'auto', width: fullscreenSize?.width }}>
             <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
+              style={{ visibility: initialPreview ? 'hidden' : undefined, pointerEvents: 'none' }}
               onPlay={(event) => {
                 if (needsScale) {
                   event.currentTarget.pause()
@@ -371,6 +375,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                 setVideoSize({ width: video.videoWidth || 16, height: video.videoHeight || 9 })
                 setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0)
               }} />
+            {initialPreview && <img className="analysis-video-media" src={initialPreview} alt="Frame awal video untuk acuan skala" style={{ objectFit: 'fill', pointerEvents: 'none' }} />}
             <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
               {displayDetections.map((d, index) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: 'pointer' }} onClick={() => selectDetectionBox(d, index)} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</text></g> })}
             </svg>
@@ -384,11 +389,11 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                   y: (event.clientY - bounds.top) * activeFrame.height / bounds.height,
                 })
               }}>
-              {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={5} fill="#ffcb68" />}
+              {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={activeFrame.width * 0.012} fill="#ffcb68" stroke="#06251e" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>}
             <button className="analysis-fullscreen-button" type="button" aria-label={fullscreenSize ? 'Keluar dari layar penuh' : 'Perbesar video'} onClick={toggleVideoFullscreen}>{fullscreenSize ? <Minimize2 size={14} /> : <Expand size={14} />}</button>
             <div className="video-live-label"><i /> VIDEO <span>DETEKSI MODEL</span></div>
-            <div className="analysis-playback">
+            {!markingRuler && <div className="analysis-playback">
               <button type="button" aria-label={playing ? 'Jeda video' : 'Putar video'} onClick={() => {
                 const video = videoRef.current
                 if (!video) return
@@ -399,10 +404,10 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
               {completed && videoDuration > 0
                 ? <input type="range" aria-label="Posisi pemutaran video" aria-valuetext={timeLabel(currentTime)}
                     min={0} max={videoDuration} step="any" value={currentTime}
-                    disabled={markingRuler} onChange={(event) => seek(event.currentTarget.valueAsNumber)} />
+                    onChange={(event) => seek(event.currentTarget.valueAsNumber)} />
                 : <progress aria-label="Progres pemutaran video" max={videoDuration || 1} value={currentTime} />}
               <time>{timeLabel(currentTime)} / {timeLabel(videoDuration)}</time>
-            </div>
+            </div>}
           </div>
           <p className="analysis-disclaimer" role="status">{completed ? 'Video selesai · hasil akhir dan CSV tersedia' : counting ? 'Hasil estimasi · angka bergerak menuju hasil akhir' : resultsVisible ? 'Estimasi akhir · CSV tersedia setelah video selesai' : 'Putar video untuk melihat estimasi.'}</p>
           <div className="analysis-video-foot"><span><i className="live-indicator" /> {displayDetections.length} deteksi pada {timeLabel(currentTime)}</span><span>{result.duration_seconds.toFixed(1)} detik <b>•</b> {result.sampled_frames} frame sampel</span></div>
