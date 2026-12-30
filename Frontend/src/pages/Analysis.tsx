@@ -1,6 +1,6 @@
 import { Modal } from '@mantine/core'
 import { useReducedMotion } from '@mantine/hooks'
-import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDownToLine, Camera, CheckCircle2, Expand, Info, Minimize2, Pause, Play, Ruler, ScanLine } from 'lucide-react'
 import { EelIcon } from '../components/common/EelIcon'
 import { api } from '../services/api'
@@ -58,6 +58,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const trackedFrames = useMemo(() => result ? measureVideo(result) : [], [result])
   const firstFrame = result?.frames[0]
   const videoAspectRatio = (firstFrame?.width ?? videoSize.width) / (firstFrame?.height ?? videoSize.height)
+  const overlayAspectRatio = videoExpanded ? 'xMidYMid slice' : 'none'
   const activeCameraScale = cameraScale && firstFrame?.width === cameraScale.width && firstFrame.height === cameraScale.height ? cameraScale : null
   const needsScale = !activeCameraScale || scaleDraftChanged
   const boxHeadCm = useMemo(() => activeCameraScale
@@ -331,7 +332,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </Modal.Root>}
         {error && <p role="alert" style={{ color: '#ff6b6b', margin: '8px 0' }}>{error}</p>}
         {result && <>
-          <div className={`analysis-video${videoExpanded ? ' analysis-video-expanded' : ''}`} style={{ aspectRatio: videoAspectRatio, height: 'auto', '--analysis-video-ratio': videoAspectRatio } as CSSProperties}>
+          <div className={`analysis-video${videoExpanded ? ' analysis-video-expanded' : ''}`} style={videoExpanded ? undefined : { aspectRatio: videoAspectRatio, height: 'auto' }}>
             <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
               style={{ visibility: framePreview ? 'hidden' : undefined, pointerEvents: 'none' }}
               onPlay={(event) => {
@@ -380,11 +381,11 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                 setVideoSize({ width: video.videoWidth || 16, height: video.videoHeight || 9 })
                 setVideoDuration(Number.isFinite(video.duration) ? video.duration : 0)
               }} />
-            {framePreview && <img className="analysis-video-media" src={framePreview} alt="Cuplikan video untuk acuan skala" style={{ objectFit: 'fill', pointerEvents: 'none' }} />}
-            <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio="none" style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
+            {framePreview && <img className="analysis-video-media" src={framePreview} alt="Cuplikan video untuk acuan skala" style={{ objectFit: videoExpanded ? 'cover' : 'fill', pointerEvents: 'none' }} />}
+            <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio={overlayAspectRatio} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
               {displayDetections.map((d, index) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: 'pointer' }} onClick={() => selectDetectionBox(d, index)} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</text></g> })}
             </svg>
-            {markingRuler && activeFrame && <svg viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`} preserveAspectRatio="none"
+            {markingRuler && activeFrame && <svg viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`} preserveAspectRatio={overlayAspectRatio}
               aria-label="Tandai acuan skala"
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 4, cursor: 'crosshair' }}
               onClick={(event) => {
