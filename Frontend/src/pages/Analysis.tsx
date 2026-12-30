@@ -203,7 +203,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     setBusy(true); setError(''); setResult(null); setSelectedTrackId(null); setSeenTrackIds([]); setSampleVideo(sample); setCurrentTime(0); setHasPlayed(false)
     try {
       const body = sample ? undefined : (() => { const form = new FormData(); if (file) form.append('video', file); return form })()
-      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
+      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}?background=true`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
       const data = await response.json().catch(() => null)
       if (!response.ok || !data) {
         const message = response.status === 413
@@ -213,7 +213,27 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
             : 'Video gagal diproses.'
         throw new Error(typeof data?.detail === 'string' ? data.detail : message)
       }
-      setResult(data)
+      if (response.status !== 202) {
+        setResult(data)
+        return
+      }
+      for (let attempt = 0; attempt < 150; attempt++) {
+        await new Promise<void>((resolve) => window.setTimeout(resolve, 4000))
+        let status: Response
+        try {
+          status = await fetch(`${api}/analysis-jobs/${encodeURIComponent(data.job_id)}`, { credentials: 'include', cache: 'no-store' })
+        } catch {
+          continue
+        }
+        if (status.status >= 500) continue
+        const job = await status.json().catch(() => null)
+        if (!status.ok || job?.status === 'failed') throw new Error(job?.detail || 'Status analisis tidak dapat dimuat.')
+        if (job?.status === 'done') {
+          setResult(job.result)
+          return
+        }
+      }
+      throw new Error('Analisis belum selesai setelah 10 menit. Coba lagi dengan klip yang lebih pendek.')
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Backend tidak dapat dihubungi.')
     } finally { setBusy(false) }

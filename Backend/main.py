@@ -1,15 +1,17 @@
 import base64
 import filecmp
+import logging
 import os
 import tempfile
 from pathlib import Path
 from threading import Lock
+from time import monotonic
 from uuid import uuid4
 
 import cv2
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -41,6 +43,9 @@ app.include_router(auth_router)
 app.include_router(history_router)
 model = None
 analysis_lock = Lock()
+jobs_lock = Lock()
+analysis_jobs = {}
+logger = logging.getLogger("uvicorn.error")
 
 
 def get_model():
@@ -62,8 +67,9 @@ def health():
     return {"status": "ok", "model_ready": MODEL_PATH.is_file()}
 
 
-@app.post("/analyze", dependencies=[Depends(require_session)])
-async def analyze_video(video: UploadFile = File(...)):
+@app.post("/analyze")
+async def analyze_video(background_tasks: BackgroundTasks, video: UploadFile = File(...),
+                        background: bool = False, user=Depends(require_session)):
     suffix = Path(video.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported video format")
@@ -79,18 +85,68 @@ async def analyze_video(video: UploadFile = File(...)):
                     raise HTTPException(status_code=413, detail="Video exceeds 500 MB")
                 temp.write(chunk)
 
-        return await run_in_threadpool(analyze_path, temp_path, video.filename or temp_path.name)
+        name = video.filename or temp_path.name
+        if background:
+            response = enqueue_analysis(background_tasks, temp_path, name, user["username"], remove_video=True)
+            temp_path = None
+            return response
+        return await run_in_threadpool(analyze_path, temp_path, name)
     finally:
         await video.close()
         if temp_path is not None:
             temp_path.unlink(missing_ok=True)
 
 
-@app.post("/analyze-sample", dependencies=[Depends(require_session)])
-def analyze_sample_video():
+@app.post("/analyze-sample")
+def analyze_sample_video(background_tasks: BackgroundTasks, background: bool = False,
+                         user=Depends(require_session)):
     if not SAMPLE_VIDEO_PATH.is_file():
         raise HTTPException(status_code=404, detail="Sample video video_sidat1.mp4 was not found in the project folder")
+    if background:
+        return enqueue_analysis(background_tasks, SAMPLE_VIDEO_PATH, SAMPLE_VIDEO_PATH.name, user["username"])
     return analyze_path(SAMPLE_VIDEO_PATH, SAMPLE_VIDEO_PATH.name)
+
+
+def enqueue_analysis(tasks, path, name, username, *, remove_video=False):
+    with jobs_lock:
+        for key, job in list(analysis_jobs.items()):
+            if job["status"] != "processing" and monotonic() - job["finished_at"] > 600:
+                del analysis_jobs[key]
+        if any(job["status"] == "processing" for job in analysis_jobs.values()):
+            raise HTTPException(503, "Server sedang menganalisis video lain. Coba lagi setelah proses selesai.")
+        if len(analysis_jobs) >= 8:
+            del analysis_jobs[next(iter(analysis_jobs))]
+        job_id = str(uuid4())
+        analysis_jobs[job_id] = {"username": username, "status": "processing"}
+    tasks.add_task(run_analysis_job, job_id, path, name, remove_video)
+    return JSONResponse({"job_id": job_id}, status_code=202)
+
+
+def run_analysis_job(job_id, path, name, remove_video):
+    try:
+        outcome = {"status": "done", "result": analyze_path(path, name)}
+    except HTTPException as exc:
+        outcome = {"status": "failed", "detail": exc.detail}
+    except Exception:
+        logger.exception("Video analysis job failed")
+        outcome = {"status": "failed", "detail": "Server gagal memproses video ini."}
+    finally:
+        if remove_video:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.exception("Could not remove temporary analysis video")
+    with jobs_lock:
+        analysis_jobs[job_id].update(outcome, finished_at=monotonic())
+
+
+@app.get("/analysis-jobs/{job_id}")
+def get_analysis_job(job_id: str, user=Depends(require_session)):
+    with jobs_lock:
+        job = analysis_jobs.get(job_id)
+        if job is None or job["username"] != user["username"]:
+            raise HTTPException(404, "Proses analisis tidak lagi tersedia. Silakan mulai ulang analisis.")
+        return {key: value for key, value in job.items() if key in ("status", "result", "detail")}
 
 
 @app.get("/sample-video", dependencies=[Depends(require_session)])
