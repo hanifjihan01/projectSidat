@@ -51,6 +51,8 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const [scaleDraftChanged, setScaleDraftChanged] = useState(false)
   const [markingRuler, setMarkingRuler] = useState(false)
   const [rulerStart, setRulerStart] = useState<Point | null>(null)
+  const [fishMark, setFishMark] = useState<{ id: number; kind: 'head' | 'body'; points: Point[] } | null>(null)
+  const [fishMeasurements, setFishMeasurements] = useState<Record<number, { head?: number; body?: number }>>({})
   const [scaleError, setScaleError] = useState('')
   const [videoSize, setVideoSize] = useState({ width: 16, height: 9 })
   const [videoExpanded, setVideoExpanded] = useState(false)
@@ -68,6 +70,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     ? new Map([...boxHeadCm].map(([id, cm]) => [id, correctBoxHead(cm)]))
     : new Map<number, number>(), [activeCameraScale, boxHeadCm])
   const headSource = (id: number) => {
+    if (activeCameraScale && fishMeasurements[id]?.head !== undefined) return 'Diukur dari dua titik'
     if (!automaticHeadCm.has(id)) return ''
     if (activeCameraScale && automaticHeadCm.get(id) === boxHeadCm.get(id)) return 'Estimasi kotak awal'
     return activeCameraScale ? 'Estimasi kotak terkoreksi' : 'Estimasi dari kotak'
@@ -75,9 +78,12 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const maxVideoHeadCm = [...automaticHeadCm.values()].reduce((maximum, value) => Math.max(maximum, value), maxReferenceHeadCm)
   const frameMeasurements = useMemo(() => trackedFrames.map((frame) => frame.map((detection) => {
     const id = detection.track_id
-    const headCm = id == null ? undefined : automaticHeadCm.get(id)
-    return headCm === undefined ? detection : { ...detection, ...estimateManualHead(headCm) }
-  })), [trackedFrames, automaticHeadCm])
+    if (id == null || !activeCameraScale) return detection
+    const marked = fishMeasurements[id]
+    const headCm = marked?.head !== undefined ? marked.head / activeCameraScale.pixelsPerCm : automaticHeadCm.get(id)
+    const estimate = headCm === undefined ? detection : { ...detection, ...estimateManualHead(headCm) }
+    return marked?.body === undefined ? estimate : { ...estimate, lengthCm: marked.body / activeCameraScale.pixelsPerCm }
+  })), [trackedFrames, automaticHeadCm, activeCameraScale, fishMeasurements])
   const detections = frameMeasurements.flat()
   const fishCount = new Set(detections.map((detection) => detection.track_id).filter((id): id is number => id != null)).size
   const fishSummaries = [...detections.reduce((groups, detection) => {
@@ -114,8 +120,27 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const showFishSummary = hasPlayed && (knownSampleVideo || (resultsVisible && !counting))
   const hasDetectionRows = !!result && (showFishSummary ? fishSummaries.length > 0 : displayDetections.length > 0)
   const fishTabIds = seenTrackIds
+  const markingFishId = selected?.track_id
+  const canMarkFish = !completed && !needsScale && !markingRuler && markingFishId != null
+    && displayDetections.some((item) => item.track_id === markingFishId)
+
+  const saveFishMark = (mark: NonNullable<typeof fishMark>) => {
+    const pixels = mark.points.slice(1).reduce((length, point, index) => {
+      const previous = mark.points[index]
+      return length + Math.hypot(point.x - previous.x, point.y - previous.y)
+    }, 0)
+    if (!(pixels > 0 && Number.isFinite(pixels))) return
+    setFishMeasurements((previous) => ({ ...previous, [mark.id]: { ...previous[mark.id], [mark.kind]: pixels } }))
+    setFishMark(null)
+  }
 
   const markPoint = (point: Point) => {
+    if (fishMark) {
+      const mark = { ...fishMark, points: [...fishMark.points, point] }
+      if (mark.kind === 'head' && mark.points.length === 2) saveFishMark(mark)
+      else setFishMark(mark)
+      return
+    }
     if (!rulerStart) {
       setRulerStart(point)
       return
@@ -165,6 +190,8 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     if (!sample && !file) return
     setScalePromptOpened(false)
     setScaleDraftChanged(false)
+    setFishMark(null)
+    setFishMeasurements({})
     setMarkingRuler(false)
     setRulerStart(null)
     setRulerPixels('')
@@ -292,7 +319,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
             <label>Jarak asli (cm) <input type="number" min="0.01" step="any" required value={rulerCm} onChange={(event) => setRulerCm(event.target.value)} /></label>
             <label>Jarak (piksel) <input type="number" min="0.01" step="any" required value={rulerPixels} onChange={(event) => setRulerPixels(event.target.value)} /></label>
             <div className="analysis-action-buttons">
-              <button type="button" disabled={!activeFrame} onClick={() => {
+              <button type="button" disabled={!activeFrame || !!fishMark} onClick={() => {
                 videoRef.current?.pause()
                 setMarkingRuler(!markingRuler)
                 setRulerStart(null)
@@ -308,6 +335,21 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
           {scaleError && <p role="alert">{scaleError}</p>}
           {markingRuler && <p role="status">Tandai titik {rulerStart ? 'kedua' : 'pertama'} pada gambar video.</p>}
         </details>}
+        {result && activeCameraScale && !completed && <div className="head-length-editor">
+          <b>Ukur sidat langsung dari video</b>
+          <p>Jeda di frame yang jelas dan pilih kotak ikan. Tandai kepala dari moncong sampai ujung belakang kepala, atau ikuti garis tengah tubuh sampai ujung ekor.</p>
+          <div className="analysis-action-buttons">
+            {(['head', 'body'] as const).map((kind) => <button key={kind} type="button" disabled={!canMarkFish || !!fishMark} onClick={() => {
+              if (markingFishId == null) return
+              videoRef.current?.pause()
+              setFishMark({ id: markingFishId, kind, points: [] })
+            }}>{kind === 'head' ? 'Ukur kepala' : 'Ukur panjang tubuh'}</button>)}
+            {fishMark?.kind === 'body' && <button type="button" className="action-run" disabled={fishMark.points.length < 2} onClick={() => saveFishMark(fishMark)}>Simpan panjang tubuh</button>}
+            {fishMark && <button type="button" onClick={() => setFishMark(null)}>Batal ukur</button>}
+          </div>
+          {fishMark && <p role="status">Sidat #{fishMark.id} · {fishMark.kind === 'head' ? (fishMark.points.length ? 'Tandai ujung belakang kepala.' : 'Tandai ujung moncong.') : 'Tandai titik sepanjang tengah tubuh, dari moncong sampai ekor.'}</p>}
+          <p>Bobot tetap diperkirakan dari tabel acuan. Menandai tubuh mengukur panjangnya langsung, termasuk saat tubuh melengkung.</p>
+        </div>}
         {result && !activeCameraScale && <p className="analysis-disclaimer">Kotak deteksi terbaca dalam piksel. Aktifkan skala penggaris agar kepala otomatis diperkirakan dalam cm.</p>}
         {result && <Modal.Root opened={active && scalePromptOpened} onClose={() => setScalePromptOpened(false)} centered size={400}
           returnFocus={false} portalProps={{ target: videoExpanded ? videoRef.current?.parentElement ?? undefined : undefined }}
@@ -392,8 +434,8 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
             <svg aria-label="Kotak deteksi pada frame video" viewBox={`0 0 ${activeFrame?.width ?? videoSize.width} ${activeFrame?.height ?? videoSize.height}`} preserveAspectRatio={overlayAspectRatio} style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', zIndex: 2 }}>
               {displayDetections.map((d, index) => { const [x1, y1, x2, y2] = d.xyxy; return <g key={`${activeFrame?.time_seconds}-${d.rawTrackId}-${x1}-${y1}`}><rect x={x1} y={y1} width={x2 - x1} height={y2 - y1} fill="#19f0a2" fillOpacity=".12" stroke="#19f0a2" strokeWidth={Math.max(2, (activeFrame?.width ?? 640) / 400)} style={{ pointerEvents: 'auto', cursor: 'pointer' }} onClick={() => selectDetectionBox(d, index)} /><text x={x1} y={Math.max(16, y1 - 5)} fill="#eafff4" fontSize={Math.max(14, (activeFrame?.width ?? 640) / 65)} stroke="#06251e" strokeWidth="3" paintOrder="stroke">{d.track_id == null ? d.class_name : `Sidat #${d.track_id}`} · {(d.confidence * 100).toFixed(0)}%{resultsVisible && d.lengthCm !== null && d.weightG !== null ? ` · ${displayLength(d.lengthCm)} cm · ${displayWeight(d.weightG)} g${d.headCm != null && d.headCm > maxReferenceHeadCm ? ' · Ekstrapolasi' : ''}` : ''}</text></g> })}
             </svg>
-            {markingRuler && activeFrame && <svg viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`} preserveAspectRatio={overlayAspectRatio}
-              aria-label="Tandai acuan skala"
+            {(markingRuler || fishMark) && activeFrame && <svg viewBox={`0 0 ${activeFrame.width} ${activeFrame.height}`} preserveAspectRatio={overlayAspectRatio}
+              aria-label={fishMark ? 'Tandai ukuran sidat' : 'Tandai acuan skala'}
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 4, cursor: 'crosshair' }}
               onClick={(event) => {
                 const transform = event.currentTarget.getScreenCTM()
@@ -401,11 +443,13 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                 const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(transform.inverse())
                 markPoint({ x: point.x, y: point.y })
               }}>
+              {fishMark && <polyline points={fishMark.points.map(({ x, y }) => `${x},${y}`).join(' ')} fill="none" stroke="#ffcb68" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
+              {fishMark?.points.map(({ x, y }, index) => <circle key={index} cx={x} cy={y} r={activeFrame.width * 0.006} fill="#ffcb68" />)}
               {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={activeFrame.width * 0.012} fill="#ffcb68" stroke="#06251e" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>}
             <button className="analysis-fullscreen-button" type="button" aria-label={videoExpanded ? 'Keluar dari layar penuh' : 'Perbesar video'} onClick={toggleVideoFullscreen}>{videoExpanded ? <Minimize2 size={14} /> : <Expand size={14} />}</button>
             <div className="video-live-label"><i /> VIDEO <span>DETEKSI MODEL</span></div>
-            {!markingRuler && <div className="analysis-playback">
+            {!markingRuler && !fishMark && <div className="analysis-playback">
               <button type="button" aria-label={playing ? 'Jeda video' : 'Putar video'} onClick={() => {
                 const video = videoRef.current
                 if (!video) return
@@ -475,7 +519,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
               onClick={() => { const tabs = fishTabsRef.current; if (tabs) tabs.scrollBy({ left: tabs.clientWidth, behavior: reducedMotion ? 'instant' : 'smooth' }) }}>›</button>}
           </div>
         </div>}
-        <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selected?.headCm != null ? `${selected.headCm.toFixed(2)} cm${selected.track_id != null && headSource(selected.track_id) ? ` · ${headSource(selected.track_id)}` : ''}` : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · panjang kepala belum diisi` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{resultsVisible && selectedEstimate ? `${displayLength(selectedEstimate.lengthCm)} cm` : '—'}</b></div><div><span>Estimasi bobot</span><b>{resultsVisible && selectedEstimate ? `${displayWeight(selectedEstimate.weightG)} g` : '—'}</b></div></div>
+        <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selected?.headCm != null ? `${selected.headCm.toFixed(2)} cm${selected.track_id != null && headSource(selected.track_id) ? ` · ${headSource(selected.track_id)}` : ''}` : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · panjang kepala belum diisi` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{resultsVisible && selected?.lengthCm != null ? `${displayLength(selected.lengthCm)} cm${selected.track_id != null && fishMeasurements[selected.track_id]?.body !== undefined ? ' · Diukur sepanjang tubuh' : ''}` : '—'}</b></div><div><span>Estimasi bobot</span><b>{resultsVisible && selectedEstimate ? `${displayWeight(selectedEstimate.weightG)} g` : '—'}</b></div></div>
       </aside>
       <section className="analysis-panel growth-trend-panel"><div className="analysis-panel-heading"><div><h2>Catatan hasil</h2><p>Batas penggunaan</p></div><Info size={14} /></div><p className="analysis-disclaimer">Pelacak memakai ciri visual dan gerak pada sekitar 10 frame per detik; hasil tampilan diambil 4 kali per detik. Jejak stabil mempertahankan ID-nya. Jejak pendek yang ukurannya ambigu antara Sidat #2 dan #3 tidak diberi ID sampai cukup jelas, agar tidak dilabeli sebagai ikan yang salah.</p></section>
       <section className="analysis-panel actions-bottom-panel"><div className="analysis-panel-heading"><div><ScanLine size={15} /><h2>Aksi &amp; Laporan</h2></div></div><div className="analysis-action-buttons"><button className="action-run" disabled={!result || !completed} onClick={downloadCsv}><ArrowDownToLine size={13} /> Unduh Hasil (CSV)</button></div></section>
