@@ -1,6 +1,6 @@
 import { Modal } from '@mantine/core'
 import { useReducedMotion } from '@mantine/hooks'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { ArrowDownToLine, Camera, CheckCircle2, Expand, Info, Minimize2, Pause, Play, Ruler, ScanLine } from 'lucide-react'
 import { EelIcon } from '../components/common/EelIcon'
 import { api } from '../services/api'
@@ -331,7 +331,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </Modal.Root>}
         {error && <p role="alert" style={{ color: '#ff6b6b', margin: '8px 0' }}>{error}</p>}
         {result && <>
-          <div className={`analysis-video${videoExpanded ? ' analysis-video-expanded' : ''}`} style={{ aspectRatio: videoAspectRatio, height: 'auto', width: videoExpanded ? `min(100vw, calc(100dvh * ${videoAspectRatio}))` : undefined }}>
+          <div className={`analysis-video${videoExpanded ? ' analysis-video-expanded' : ''}`} style={{ aspectRatio: videoAspectRatio, height: 'auto', '--analysis-video-ratio': videoAspectRatio } as CSSProperties}>
             <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
               style={{ visibility: framePreview ? 'hidden' : undefined, pointerEvents: 'none' }}
               onPlay={(event) => {
@@ -388,11 +388,10 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
               aria-label="Tandai acuan skala"
               style={{ position: 'absolute', inset: 0, width: '100%', height: '100%', zIndex: 4, cursor: 'crosshair' }}
               onClick={(event) => {
-                const bounds = event.currentTarget.getBoundingClientRect()
-                markPoint({
-                  x: (event.clientX - bounds.left) * activeFrame.width / bounds.width,
-                  y: (event.clientY - bounds.top) * activeFrame.height / bounds.height,
-                })
+                const transform = event.currentTarget.getScreenCTM()
+                if (!transform) return
+                const point = new DOMPoint(event.clientX, event.clientY).matrixTransform(transform.inverse())
+                markPoint({ x: point.x, y: point.y })
               }}>
               {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={activeFrame.width * 0.012} fill="#ffcb68" stroke="#06251e" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>}
