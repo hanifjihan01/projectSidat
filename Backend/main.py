@@ -170,10 +170,7 @@ def analyze_path(video_path: Path, video_name: str):
                         })
                 if tracker_path == UPLOAD_TRACKER_PATH:
                     mark_blue_band(frame, boxes)
-                preview_scale = min(160 / frame.shape[1], 90 / frame.shape[0], 1)
-                preview = cv2.resize(frame, (max(1, round(frame.shape[1] * preview_scale)), max(1, round(frame.shape[0] * preview_scale))), interpolation=cv2.INTER_AREA)
-                encoded_ok, encoded_preview = cv2.imencode(".jpg", preview, [cv2.IMWRITE_JPEG_QUALITY, 55])
-                thumbnail = base64.b64encode(encoded_preview).decode("ascii") if encoded_ok else None
+                thumbnail = encode_preview(frame, for_calibration=not frames)
                 frames.append({"time_seconds": round(frame_index / fps, 2), "width": frame.shape[1], "height": frame.shape[0], "thumbnail": thumbnail, "detections": boxes})
                 next_output += output_step
             if any(not capture.grab() for _ in range(track_step - 1)):
@@ -190,6 +187,17 @@ def analyze_path(video_path: Path, video_name: str):
         }
     finally:
         capture.release()
+
+
+def encode_preview(frame, *, for_calibration: bool) -> str | None:
+    # The first frame doubles as the full-size ruler preview before playback.
+    max_width, max_height, quality = (1280, 720, 88) if for_calibration else (160, 90, 55)
+    height, width = frame.shape[:2]
+    scale = min(max_width / width, max_height / height, 1)
+    if scale < 1:
+        frame = cv2.resize(frame, (max(1, round(width * scale)), max(1, round(height * scale))), interpolation=cv2.INTER_AREA)
+    encoded, jpeg = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+    return base64.b64encode(jpeg).decode("ascii") if encoded else None
 
 
 web_dir = os.getenv("SIDAT_WEB_DIR")
