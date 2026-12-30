@@ -135,11 +135,10 @@
   }
   @media (max-width: 700px) {
     .aquaculture-hero{grid-template-columns:minmax(0,1fr);gap:14px;padding:15px}
-    .hero-background{position:relative;inset:auto;grid-row:2;z-index:0;height:auto;aspect-ratio:3/1;overflow:hidden;border-radius:10px}
+    .hero-background img{object-fit:fill}
     .hero-fish-canvas{visibility:hidden}
-    .hero-shade{background:linear-gradient(110deg,#00322bf5,#003f32ae)}
-    .hero-copy{grid-row:1}
-    .hero-detection{grid-row:3;max-width:none;justify-self:stretch}
+    .hero-shade{background:linear-gradient(145deg,#00292380,transparent 49%),linear-gradient(0deg,#00272175,transparent 44%)}
+    .hero-detection{margin-top:clamp(78px,24vw,124px);max-width:none;justify-self:stretch}
     .hero-actions button{min-height:40px}
     .hero-copy p br{display:none}
   }
