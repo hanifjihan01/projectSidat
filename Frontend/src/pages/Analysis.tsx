@@ -53,10 +53,11 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const [rulerStart, setRulerStart] = useState<Point | null>(null)
   const [scaleError, setScaleError] = useState('')
   const [videoSize, setVideoSize] = useState({ width: 16, height: 9 })
-  const [fullscreenSize, setFullscreenSize] = useState<{ width: number; height: number } | null>(null)
+  const [videoExpanded, setVideoExpanded] = useState(false)
   const [localUrl, setLocalUrl] = useState<string | null>(null)
   const trackedFrames = useMemo(() => result ? measureVideo(result) : [], [result])
   const firstFrame = result?.frames[0]
+  const videoAspectRatio = (firstFrame?.width ?? videoSize.width) / (firstFrame?.height ?? videoSize.height)
   const activeCameraScale = cameraScale && firstFrame?.width === cameraScale.width && firstFrame.height === cameraScale.height ? cameraScale : null
   const needsScale = !activeCameraScale || scaleDraftChanged
   const boxHeadCm = useMemo(() => activeCameraScale
@@ -217,29 +218,32 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     setSelectedTrackId(detection.track_id ?? null)
   }
 
-  const toggleVideoFullscreen = () => {
-    const video = videoRef.current
-    const frame = video?.parentElement
-    if (!video || !frame) return
-    if (document.fullscreenElement === frame) {
-      void document.exitFullscreen()
+  const closeVideoFullscreen = async () => {
+    const frame = videoRef.current?.parentElement
+    if (frame && document.fullscreenElement === frame) await document.exitFullscreen().catch(() => undefined)
+    setVideoExpanded(false)
+  }
+
+  const toggleVideoFullscreen = async () => {
+    if (videoExpanded) {
+      await closeVideoFullscreen()
       return
     }
-    const videoWidth = video.videoWidth || videoSize.width
-    const videoHeight = video.videoHeight || videoSize.height
-    const scale = Math.min(window.innerWidth / videoWidth, window.innerHeight / videoHeight)
-    const size = { width: videoWidth * scale, height: videoHeight * scale }
-    setFullscreenSize(size)
-    void frame.requestFullscreen().catch(() => setFullscreenSize(null))
+    const frame = videoRef.current?.parentElement
+    if (!frame) return
+    setVideoExpanded(true)
+    if (!window.matchMedia('(pointer: coarse)').matches && document.fullscreenEnabled && typeof frame.requestFullscreen === 'function') {
+      await frame.requestFullscreen().catch(() => undefined)
+    }
   }
 
   useEffect(() => {
-    const resetFullscreenSize = () => {
-      if (document.fullscreenElement !== videoRef.current?.parentElement) setFullscreenSize(null)
+    const resetExpandedVideo = () => {
+      if (!document.fullscreenElement) setVideoExpanded(false)
     }
-    document.addEventListener('fullscreenchange', resetFullscreenSize)
+    document.addEventListener('fullscreenchange', resetExpandedVideo)
     return () => {
-      document.removeEventListener('fullscreenchange', resetFullscreenSize)
+      document.removeEventListener('fullscreenchange', resetExpandedVideo)
     }
   }, [])
 
@@ -298,7 +302,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </details>}
         {result && !activeCameraScale && <p className="analysis-disclaimer">Kotak deteksi terbaca dalam piksel. Aktifkan skala penggaris agar kepala otomatis diperkirakan dalam cm.</p>}
         {result && <Modal.Root opened={active && scalePromptOpened} onClose={() => setScalePromptOpened(false)} centered size={400}
-          returnFocus={false} portalProps={{ target: fullscreenSize ? videoRef.current?.parentElement ?? undefined : undefined }}
+          returnFocus={false} portalProps={{ target: videoExpanded ? videoRef.current?.parentElement ?? undefined : undefined }}
           classNames={{ content: 'head-length-dialog' }}
           transitionProps={{ transition: 'fade-up', duration: reducedMotion ? 0 : 220, exitDuration: reducedMotion ? 0 : 160 }}>
           <Modal.Overlay color="#001510" backgroundOpacity={0.58} />
@@ -314,7 +318,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
                 <button type="button" onClick={() => setScalePromptOpened(false)}>Tutup</button>
                 <button type="button" className="action-run" onClick={async () => {
                   setScalePromptOpened(false)
-                  if (document.fullscreenElement === videoRef.current?.parentElement) await document.exitFullscreen().catch(() => undefined)
+                  await closeVideoFullscreen()
                   const panel = rulerPanelRef.current
                   if (panel) {
                     panel.open = true
@@ -327,7 +331,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </Modal.Root>}
         {error && <p role="alert" style={{ color: '#ff6b6b', margin: '8px 0' }}>{error}</p>}
         {result && <>
-          <div className="analysis-video" style={{ aspectRatio: `${firstFrame?.width ?? videoSize.width} / ${firstFrame?.height ?? videoSize.height}`, height: fullscreenSize?.height ?? 'auto', width: fullscreenSize?.width }}>
+          <div className={`analysis-video${videoExpanded ? ' analysis-video-expanded' : ''}`} style={{ aspectRatio: videoAspectRatio, height: 'auto', width: videoExpanded ? `min(100vw, calc(100dvh * ${videoAspectRatio}))` : undefined }}>
             <video ref={videoRef} className="analysis-video-media" src={sampleVideo ? `${api}/sample-video` : localUrl ?? undefined} playsInline disablePictureInPicture
               style={{ visibility: framePreview ? 'hidden' : undefined, pointerEvents: 'none' }}
               onPlay={(event) => {
@@ -392,7 +396,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
               }}>
               {rulerStart && <circle cx={rulerStart.x} cy={rulerStart.y} r={activeFrame.width * 0.012} fill="#ffcb68" stroke="#06251e" strokeWidth={2} vectorEffect="non-scaling-stroke" />}
             </svg>}
-            <button className="analysis-fullscreen-button" type="button" aria-label={fullscreenSize ? 'Keluar dari layar penuh' : 'Perbesar video'} onClick={toggleVideoFullscreen}>{fullscreenSize ? <Minimize2 size={14} /> : <Expand size={14} />}</button>
+            <button className="analysis-fullscreen-button" type="button" aria-label={videoExpanded ? 'Keluar dari layar penuh' : 'Perbesar video'} onClick={toggleVideoFullscreen}>{videoExpanded ? <Minimize2 size={14} /> : <Expand size={14} />}</button>
             <div className="video-live-label"><i /> VIDEO <span>DETEKSI MODEL</span></div>
             {!markingRuler && <div className="analysis-playback">
               <button type="button" aria-label={playing ? 'Jeda video' : 'Putar video'} onClick={() => {
