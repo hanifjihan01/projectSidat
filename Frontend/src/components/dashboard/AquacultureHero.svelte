@@ -138,7 +138,11 @@
     .hero-background img{object-fit:fill}
     .hero-fish-canvas{visibility:hidden}
     .hero-shade{background:linear-gradient(145deg,#00292380,transparent 49%),linear-gradient(0deg,#00272175,transparent 44%)}
-    .hero-detection{margin-top:clamp(78px,24vw,124px);max-width:none;justify-self:stretch}
+    .hero-detection{margin-top:clamp(32px,10vw,54px);max-width:268px;justify-self:start;padding:8px 10px}
+    .detection-content{gap:9px;padding:3px 0 0}
+    .detection-fish{width:42px;height:34px}
+    .detection-fish svg{width:32px}
+    dl div{margin:3px 0}
     .hero-actions button{min-height:40px}
     .hero-copy p br{display:none}
   }

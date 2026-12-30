@@ -905,7 +905,6 @@ dl div{font-size:9.5px}.detection-health{font-size:9.5px}
 @media (max-width: 620px) {
   .dashboard-theme .dashboard-kpis,.dashboard-theme .dashboard-bottom-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
   .dashboard-theme .dashboard-bottom-grid{grid-template-columns:minmax(0,1fr)}
-  .dashboard-theme .dashboard-kpis > :last-child{grid-column:1/-1}
   .dashboard-theme .dashboard-panel-heading{flex-wrap:wrap;gap:6px}
   .dashboard-theme .welcome-copy,.app-shell .analysis-topbar-title{display:none}
   .app-shell .topbar{height:52px;min-height:52px;align-items:center;padding-block:0}
