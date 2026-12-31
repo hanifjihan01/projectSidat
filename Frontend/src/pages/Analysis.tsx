@@ -10,7 +10,7 @@ import sidatReference from '../data/sidat-reference.json'
 
 type Detection = { class_id: number; class_name: string; confidence: number; xyxy: number[]; track_id?: number | null; rawTrackId?: number | null; identity_marker?: string }
 type Frame = { time_seconds: number; width: number; height: number; thumbnail?: string | null; detections: Detection[] }
-type AnalysisResult = { run_id: string; video_name: string; is_reference_sample?: boolean; duration_seconds: number; sampled_frames: number; frames: Frame[]; note: string }
+type AnalysisResult = { run_id: string; video_name: string; is_reference_sample?: boolean; duration_seconds: number; sampled_frames: number; tracking_fps?: number; frames: Frame[]; note: string }
 type FishEstimate = Detection & { time: number; width: number; height: number; headCm: number | null; lengthCm: number | null; weightG: number | null }
 type CameraScale = { pixelsPerCm: number; width: number; height: number }
 type Point = { x: number; y: number }
@@ -35,6 +35,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
   const [scalePromptOpened, setScalePromptOpened] = useState(false)
   const [result, setResult] = useState<AnalysisResult | null>(null)
   const [busy, setBusy] = useState(false)
+  const [fastAnalysis, setFastAnalysis] = useState(false)
   const [error, setError] = useState('')
   const [sampleVideo, setSampleVideo] = useState(false)
   const [playing, setPlaying] = useState(false)
@@ -203,7 +204,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     setBusy(true); setError(''); setResult(null); setSelectedTrackId(null); setSeenTrackIds([]); setSampleVideo(sample); setCurrentTime(0); setHasPlayed(false)
     try {
       const body = sample ? undefined : (() => { const form = new FormData(); if (file) form.append('video', file); return form })()
-      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}?background=true`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
+      const response = await fetch(`${api}/analyze${sample ? '-sample' : ''}?background=true${!sample && fastAnalysis ? '&fast=true' : ''}`, { method: 'POST', credentials: 'include', ...(body ? { body } : {}) })
       const data = await response.json().catch(() => null)
       if (!response.ok || !data) {
         const message = response.status === 413
@@ -328,6 +329,10 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
           <button className="action-run" disabled={busy || !file} onClick={() => void analyze()}><Play size={12} /> {busy && !sampleVideo ? 'Memproses…' : 'Analisis Video'}</button>
           <button disabled={busy} onClick={() => analyze(true)}><Play size={12} /> {busy && sampleVideo ? 'Memproses…' : 'Gunakan video_sidat1.mp4'}</button>
         </div>
+        {file && <p className="analysis-disclaimer">
+          <label><input type="checkbox" checked={fastAnalysis} disabled={busy} onChange={(event) => setFastAnalysis(event.target.checked)} /> Mode cepat</label>
+          {' · Lebih sedikit frame, gerakan singkat bisa terlewat.'}
+        </p>}
         {result && <details ref={rulerPanelRef} className="head-length-editor">
           <summary>Skala penggaris{activeCameraScale ? ` · ${activeCameraScale.pixelsPerCm.toFixed(2)} px/cm aktif` : ''}</summary>
           <p>Jeda di frame yang jelas, lalu tandai dua ujung sisi dalam akuarium yang panjangnya diketahui. Gunakan skala ini untuk posisi kamera dan zoom yang sama.</p>
@@ -541,7 +546,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
         </div>}
         <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selected?.headCm != null ? `${selected.headCm.toFixed(2)} cm${selected.track_id != null && headSource(selected.track_id) ? ` · ${headSource(selected.track_id)}` : ''}` : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · panjang kepala belum diisi` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{resultsVisible && selected?.lengthCm != null ? `${displayLength(selected.lengthCm)} cm${selected.track_id != null && fishMeasurements[selected.track_id]?.body !== undefined ? ' · Diukur sepanjang tubuh' : ''}` : '—'}</b></div><div><span>Estimasi bobot</span><b>{resultsVisible && selectedEstimate ? `${displayWeight(selectedEstimate.weightG)} g` : '—'}</b></div></div>
       </aside>
-      <section className="analysis-panel growth-trend-panel"><div className="analysis-panel-heading"><div><h2>Catatan hasil</h2><p>Batas penggunaan</p></div><Info size={14} /></div><p className="analysis-disclaimer">Pelacak memakai ciri visual dan gerak pada sekitar 10 frame per detik; hasil tampilan diambil 4 kali per detik. Jejak stabil mempertahankan ID-nya. Jejak pendek yang ukurannya ambigu antara Sidat #2 dan #3 tidak diberi ID sampai cukup jelas, agar tidak dilabeli sebagai ikan yang salah.</p></section>
+      <section className="analysis-panel growth-trend-panel"><div className="analysis-panel-heading"><div><h2>Catatan hasil</h2><p>Batas penggunaan</p></div><Info size={14} /></div><p className="analysis-disclaimer">Pelacak memakai ciri visual dan gerak pada sekitar {result?.tracking_fps ?? 10} frame per detik; hasil tampilan diambil 4 kali per detik. Jejak stabil mempertahankan ID-nya. Jejak pendek yang ukurannya ambigu antara Sidat #2 dan #3 tidak diberi ID sampai cukup jelas, agar tidak dilabeli sebagai ikan yang salah.</p></section>
       <section className="analysis-panel actions-bottom-panel"><div className="analysis-panel-heading"><div><ScanLine size={15} /><h2>Aksi &amp; Laporan</h2></div></div><div className="analysis-action-buttons"><button className="action-run" disabled={!result || !completed} onClick={downloadCsv}><ArrowDownToLine size={13} /> Unduh Hasil (CSV)</button></div></section>
       </div>
     </div>
