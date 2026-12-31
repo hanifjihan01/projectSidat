@@ -69,7 +69,7 @@ def health():
 
 @app.post("/analyze")
 async def analyze_video(background_tasks: BackgroundTasks, video: UploadFile = File(...),
-                        background: bool = False, fast: bool = False, user=Depends(require_session)):
+                        background: bool = False, user=Depends(require_session)):
     suffix = Path(video.filename or "").suffix.lower()
     if suffix not in ALLOWED_EXTENSIONS:
         raise HTTPException(status_code=400, detail="Unsupported video format")
@@ -87,10 +87,10 @@ async def analyze_video(background_tasks: BackgroundTasks, video: UploadFile = F
 
         name = video.filename or temp_path.name
         if background:
-            response = enqueue_analysis(background_tasks, temp_path, name, user["username"], remove_video=True, fast=fast)
+            response = enqueue_analysis(background_tasks, temp_path, name, user["username"], remove_video=True)
             temp_path = None
             return response
-        return await run_in_threadpool(analyze_path, temp_path, name, fast=fast)
+        return await run_in_threadpool(analyze_path, temp_path, name)
     finally:
         await video.close()
         if temp_path is not None:
@@ -107,7 +107,7 @@ def analyze_sample_video(background_tasks: BackgroundTasks, background: bool = F
     return analyze_path(SAMPLE_VIDEO_PATH, SAMPLE_VIDEO_PATH.name)
 
 
-def enqueue_analysis(tasks, path, name, username, *, remove_video=False, fast=False):
+def enqueue_analysis(tasks, path, name, username, *, remove_video=False):
     with jobs_lock:
         for key, job in list(analysis_jobs.items()):
             if job["status"] != "processing" and monotonic() - job["finished_at"] > 600:
@@ -118,13 +118,13 @@ def enqueue_analysis(tasks, path, name, username, *, remove_video=False, fast=Fa
             del analysis_jobs[next(iter(analysis_jobs))]
         job_id = str(uuid4())
         analysis_jobs[job_id] = {"username": username, "status": "processing"}
-    tasks.add_task(run_analysis_job, job_id, path, name, remove_video, fast)
+    tasks.add_task(run_analysis_job, job_id, path, name, remove_video)
     return JSONResponse({"job_id": job_id}, status_code=202)
 
 
-def run_analysis_job(job_id, path, name, remove_video, fast):
+def run_analysis_job(job_id, path, name, remove_video):
     try:
-        outcome = {"status": "done", "result": analyze_path(path, name, fast=fast)}
+        outcome = {"status": "done", "result": analyze_path(path, name)}
     except HTTPException as exc:
         outcome = {"status": "failed", "detail": exc.detail}
     except Exception:
@@ -190,17 +190,17 @@ def horizontal_band_matches(mask, coordinates):
     return matches
 
 
-def analyze_path(video_path: Path, video_name: str, *, fast: bool = False):
+def analyze_path(video_path: Path, video_name: str):
     # Both routes share one stateful tracker.
     if not analysis_lock.acquire(blocking=False):
         raise HTTPException(status_code=503, detail="Server sedang menganalisis video lain. Coba lagi setelah proses selesai.")
     try:
-        return track_video(video_path, video_name, fast=fast)
+        return track_video(video_path, video_name)
     finally:
         analysis_lock.release()
 
 
-def track_video(video_path: Path, video_name: str, *, fast: bool):
+def track_video(video_path: Path, video_name: str):
     detector = get_model()
     is_reference_sample = SAMPLE_VIDEO_PATH.is_file() and filecmp.cmp(video_path, SAMPLE_VIDEO_PATH, shallow=False)
     tracker_path = TRACKER_PATH if is_reference_sample or video_name.lower() == SAMPLE_VIDEO_PATH.name.lower() else UPLOAD_TRACKER_PATH
@@ -212,8 +212,7 @@ def track_video(video_path: Path, video_name: str, *, fast: bool):
     try:
         fps = capture.get(cv2.CAP_PROP_FPS) or 1
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-        tracking_fps = 6 if fast else 10
-        track_step = max(1, round(fps / tracking_fps))
+        track_step = max(1, round(fps / 10))
         output_step = max(1, round(fps / 4))
         if detector.predictor and hasattr(detector.predictor, "trackers"):
             detector.predictor.trackers = []
@@ -252,9 +251,8 @@ def track_video(video_path: Path, video_name: str, *, fast: bool):
             "is_reference_sample": is_reference_sample,
             "duration_seconds": round(frame_count / fps, 2),
             "sampled_frames": len(frames),
-            "tracking_fps": tracking_fps,
             "frames": frames,
-            "note": f"Visual ReID and motion tracking target {tracking_fps} frames per second; results are sampled at about 4 frames per second. Sample IDs are assigned consistently by each track's video-wide median head-box size.",
+            "note": "Visual ReID and motion tracking run at about 10 frames per second; results are sampled at about 4 frames per second. Sample IDs are assigned consistently by each track's video-wide median head-box size.",
         }
     finally:
         capture.release()
