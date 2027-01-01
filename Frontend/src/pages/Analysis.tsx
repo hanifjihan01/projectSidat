@@ -109,6 +109,7 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
     ? displayDetections[selectedDetection] ?? displayDetections[0]
     : hasPlayed ? detections.filter((detection) => detection.track_id === selectedTrackId && (completed || detection.time <= currentTime)).reduce<FishEstimate | undefined>((latest, current) => !latest || current.time > latest.time ? current : latest, undefined) : undefined
   const selectedEstimate = hasEstimate(selected) ? selected : null
+  const markedHeadPixels = selected?.track_id == null ? undefined : fishMeasurements[selected.track_id]?.head
   const reducedMotion = useReducedMotion()
   const displayedProgress = completed ? 1 : resultCountProgress(currentTime, videoDuration)
   const resultsVisible = completed || (hasPlayed && videoDuration > 0 && (!reducedMotion || displayedProgress === 1))
@@ -540,6 +541,11 @@ export function Analysis({ active, file, onFileChange, onComplete }: { active: b
           </div>
         </div>}
         <div className="fish-info-list"><div><span>ID pelacakan</span><b>{selected?.track_id == null ? '—' : `Sidat #${selected.track_id}`}</b></div><div><span>Kelas model</span><b>{selected?.class_name ?? '—'}</b></div><div><span>Keyakinan</span><b>{selected ? `${(selected.confidence * 100).toFixed(1)}%` : hasPlayed ? '—' : '0.0%'}</b></div><div><span>Panjang kepala</span><b>{selected?.headCm != null ? `${selected.headCm.toFixed(2)} cm${selected.track_id != null && headSource(selected.track_id) ? ` · ${headSource(selected.track_id)}` : ''}` : selected ? `${Math.max(selected.xyxy[2] - selected.xyxy[0], selected.xyxy[3] - selected.xyxy[1]).toFixed(1)} px · panjang kepala belum diisi` : '—'}</b></div><div><span>Estimasi panjang total</span><b>{resultsVisible && selected?.lengthCm != null ? `${displayLength(selected.lengthCm)} cm${selected.track_id != null && fishMeasurements[selected.track_id]?.body !== undefined ? ' · Diukur sepanjang tubuh' : ''}` : '—'}</b></div><div><span>Estimasi bobot</span><b>{resultsVisible && selectedEstimate ? `${displayWeight(selectedEstimate.weightG)} g` : '—'}</b></div></div>
+        {markedHeadPixels !== undefined && activeCameraScale && selected?.headCm != null && <div className="head-length-editor" aria-label="Perhitungan panjang kepala">
+          <b>Perhitungan panjang kepala</b>
+          <p>Jarak moncong ke belakang kepala ÷ skala penggaris</p>
+          <strong>{markedHeadPixels.toFixed(2)} px ÷ {activeCameraScale.pixelsPerCm.toFixed(2)} px/cm ≈ {selected.headCm.toFixed(2)} cm</strong>
+        </div>}
       </aside>
       <section className="analysis-panel growth-trend-panel"><div className="analysis-panel-heading"><div><h2>Catatan hasil</h2><p>Batas penggunaan</p></div><Info size={14} /></div><p className="analysis-disclaimer">Pelacak memakai ciri visual dan gerak pada sekitar 10 frame per detik; hasil tampilan diambil 4 kali per detik. Jejak stabil mempertahankan ID-nya. Jejak pendek yang ukurannya ambigu antara Sidat #2 dan #3 tidak diberi ID sampai cukup jelas, agar tidak dilabeli sebagai ikan yang salah.</p></section>
       <section className="analysis-panel actions-bottom-panel"><div className="analysis-panel-heading"><div><ScanLine size={15} /><h2>Aksi &amp; Laporan</h2></div></div><div className="analysis-action-buttons"><button className="action-run" disabled={!result || !completed} onClick={downloadCsv}><ArrowDownToLine size={13} /> Unduh Hasil (CSV)</button></div></section>
